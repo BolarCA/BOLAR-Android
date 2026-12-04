@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useAuth, useCan } from '@/lib/auth';
 import { ApiError } from '@/lib/api-client';
 import { useAddDeadline, useCase, useCaseLegalHold, useCaseTimeline, useUpdateCase, type CaseDto } from '@/lib/hooks/legal';
-import { auditManifestUrl, useExport, useExportDecision, useExports, useRequestExport, type ExportJobDto } from '@/lib/hooks/packet-export';
+import { useDownloadAuditManifest, useExport, useExportDecision, useExports, useRequestExport, type ExportJobDto } from '@/lib/hooks/packet-export';
 import { Alert, Badge, Button, Card, Input, Modal, PageHeader, Select, statusTone } from '@/components/ui';
 import { StateView } from '@/components/ui/state-view';
 import { dueLabel, fmtDate, fmtDateTime, humanize, shortId } from './util';
@@ -112,6 +112,7 @@ function EvidencePanel({ c }: { c: CaseDto }) {
   const exportsQ = useExports({ sourceType: 'case', sourceId: c.id }, canRequest);
   const request = useRequestExport();
   const decide = useExportDecision();
+  const manifest = useDownloadAuditManifest();
   const [note, setNote] = useState('');
   return (
     <Card title="Evidence packet" actions={canRequest && <Button variant="secondary" loading={request.isPending} onClick={() => request.mutate({ kind: 'evidence_packet', sourceType: 'case', sourceId: c.id, redaction: { fields: ['ssnLast4', 'dateOfBirth'] } })}>Request export</Button>}>
@@ -124,12 +125,12 @@ function EvidencePanel({ c }: { c: CaseDto }) {
               {d.pages.flatMap((p) => p.items).map((j: ExportJobDto) => (
                 <li key={j.id} className="py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div><p className="text-sm font-medium">{humanize(j.kind)} · {shortId(j.id)}</p><p className="text-xs text-muted">requested {fmtDateTime(j.createdAt)}{j.redactionJson.fields?.length ? ` · redacts ${j.redactionJson.fields.join(', ')}` : ''}</p></div>
+                    <div><p className="text-sm font-medium">{humanize(j.kind)} · {shortId(j.id)}</p><p className="text-xs text-muted">{humanize(j.sourceType)} {shortId(j.sourceId)} · requested {fmtDateTime(j.createdAt)} by {j.requestedBy === me?.actor.id ? 'you' : `user ${shortId(j.requestedBy)}`}{j.redactionJson.fields?.length ? ` · redacts ${j.redactionJson.fields.join(', ')}` : ''}</p></div>
                     <Badge tone={statusTone(j.status)}>{j.status}</Badge>
                   </div>
                   {j.status === 'requested' && canApprove && j.requestedBy !== me?.actor.id && (
                     <div className="mt-2 flex flex-wrap items-end gap-2">
-                      <Input label="Review note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Why this packet may be released" />
+                      <Input id={`export-note-${j.id}`} label="Review note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Why this packet may be released" />
                       <Button loading={decide.isPending} onClick={() => decide.mutate({ id: j.id, decision: 'approve', note: note || 'Approved from case workspace' })}>Approve export</Button>
                       <Button variant="ghost" onClick={() => decide.mutate({ id: j.id, decision: 'deny', note: note || 'Denied from case workspace' })}>Deny</Button>
                     </div>
@@ -144,7 +145,13 @@ function EvidencePanel({ c }: { c: CaseDto }) {
         </StateView>
       )}
       {decide.isError && <Alert tone="danger" title={decide.error instanceof ApiError ? decide.error.message : 'Decision failed'} />}
-      {canAudit && <p className="mt-3 text-xs"><a className="text-cobalt-600 underline" href={auditManifestUrl('case', c.id)} target="_blank" rel="noreferrer">Audit manifest for this case (JSON)</a></p>}
+      {canAudit && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+          <Button variant="ghost" loading={manifest.isPending} onClick={() => manifest.mutate({ resourceType: 'case', resourceId: c.id })}>Download audit manifest (JSON)</Button>
+          {manifest.isSuccess && <span className="text-muted">{manifest.data.count} events · sha256 <code className="break-all">{manifest.data.sha256.slice(0, 16)}…</code></span>}
+          {manifest.isError && <span className="text-danger-600">{manifest.error instanceof ApiError ? manifest.error.message : 'Could not load the audit manifest'}</span>}
+        </div>
+      )}
     </Card>
   );
 }

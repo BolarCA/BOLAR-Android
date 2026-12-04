@@ -34,12 +34,14 @@ export function OpsDashboard() {
   const review = useLeases({ status: 'review' }, can.leases);
   const approved = useLeases({ status: 'approved' }, can.leases);
   const sent = useLeases({ status: 'sent' }, can.leases);
-  const evaluations = useEvaluations(can.compliance ? { reviewed: 'false' } : {});
-  const notices = useNotices({ status: 'pending_approval' });
-  const screening = useApplications({ status: 'screening' });
-  const inReview = useApplications({ status: 'review' });
-  const access = useSensitiveAccessRequests({ status: 'pending' });
-  const properties = useProperties();
+  // Every source is fetched only when the role holds the permission; otherwise the API would answer 403 and audit an
+  // `access.denied` row on each dashboard load.
+  const evaluations = useEvaluations({ reviewed: 'false' }, can.compliance);
+  const notices = useNotices({ status: 'pending_approval' }, can.notices);
+  const screening = useApplications({ status: 'screening' }, can.applications);
+  const inReview = useApplications({ status: 'review' }, can.applications);
+  const access = useSensitiveAccessRequests({ status: 'pending' }, can.access);
+  const properties = useProperties({}, can.properties);
   const [f, setF] = useState<QueueFilters>(EMPTY_FILTERS);
 
   const sources = [

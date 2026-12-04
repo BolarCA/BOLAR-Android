@@ -86,6 +86,23 @@ function stopReasonOf(m: Anthropic.Message): AiStopReason {
   }
 }
 
+/** Maximum tool calls executed per plan; the model is told the same limit in PLAN_INSTRUCTION. */
+export const MAX_PLANNED_CALLS = 3;
+
+/**
+ * Turn the planning response into a plan. The answer turn replays this assistant content and must carry exactly one
+ * tool_result per tool_use, so tool_use blocks beyond the kept calls (and every tool_use on a refusal) are dropped from
+ * `replay` rather than left dangling, which the API would reject with a 400 after the user already paid for the plan turn.
+ */
+export function planFromMessage(message: Anthropic.Message): AiPlan {
+  const stopReason = stopReasonOf(message);
+  const calls: AiPlannedCall[] = stopReason === 'refusal' ? [] : message.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use').slice(0, MAX_PLANNED_CALLS).map((b) => ({ id: b.id, name: b.name, input: (b.input ?? {}) as Record<string, unknown> }));
+  const text = message.content.filter((b): b is Anthropic.TextBlock => b.type === 'text').map((b) => b.text).join('\n').trim() || null;
+  const kept = new Set(calls.map((c) => c.id));
+  const replay = message.content.filter((b) => b.type !== 'tool_use' || kept.has(b.id));
+  return { calls, text: stopReason === 'refusal' ? 'I can’t help with that request.' : text, usage: usageOf(message), model: message.model, stopReason, replay };
+}
+
 /**
  * Anthropic provider using the official SDK with tool use. `sandbox` calls the real API with a reduced output cap and is
  * for staging only; `production` requires NODE_ENV=production. Only `mock` runs in tests and local development.
@@ -121,11 +138,7 @@ export class AnthropicAiProvider implements AiProvider {
   }
 
   async plan(req: AiPlanRequest, ctx: AdapterRequestContext): Promise<AiPlan> {
-    const message = await this.create(buildPlanParams(req, this.model, this.maxTokens), ctx);
-    const stopReason = stopReasonOf(message);
-    const calls: AiPlannedCall[] = stopReason === 'refusal' ? [] : message.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use').slice(0, 3).map((b) => ({ id: b.id, name: b.name, input: (b.input ?? {}) as Record<string, unknown> }));
-    const text = message.content.filter((b): b is Anthropic.TextBlock => b.type === 'text').map((b) => b.text).join('\n').trim() || null;
-    return { calls, text: stopReason === 'refusal' ? 'I can’t help with that request.' : text, usage: usageOf(message), model: message.model, stopReason, replay: message.content };
+    return planFromMessage(await this.create(buildPlanParams(req, this.model, this.maxTokens), ctx));
   }
 
   async answer(req: AiAnswerRequest, ctx: AdapterRequestContext): Promise<AiAnswer> {

@@ -25,7 +25,8 @@ trap 'rm -rf "$WORK"' EXIT
 if [ -z "${DATABASE_URL:-}" ] && [ -f .env ]; then
   DATABASE_URL="$(grep -E '^DATABASE_URL=' .env | tail -1 | cut -d= -f2-)"
 fi
-DB_NAME="$(echo "${DATABASE_URL:-unknown}" | sed -E 's#\?.*##; s#.*/##')"
+# Derive the database name with parameter expansion only: the URL (and its password) never leaves this shell.
+DB_NAME="${DATABASE_URL:-unknown}"; DB_NAME="${DB_NAME%%\?*}"; DB_NAME="${DB_NAME##*/}"
 
 step() { # step <name> <command...>: records name, pass/fail and seconds for the report
   local name=$1; shift

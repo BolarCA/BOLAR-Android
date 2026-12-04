@@ -10,7 +10,9 @@
 #     --skip-tests  stop after the row-count comparison and `prisma migrate status`
 #
 # Environment: DATABASE_URL (or bolar-platform/.env), psql/pg_dump/pg_restore 16 on PATH, workspace packages built
-# (`scripts/dev-bootstrap.sh` does this). SCRATCH_DB overrides the generated scratch database name.
+# (`scripts/dev-bootstrap.sh` does this). SCRATCH_DB overrides the generated scratch database name (letters, digits
+# and underscores only). The database password is handed to the Postgres tools through PGPASSWORD (or your ~/.pgpass),
+# never on a command line, so it does not show up in the process list.
 #
 # Warning: the tenant-isolation suite truncates every table in the database it runs against. This script only ever
 # points it at the scratch copy; never run it against the restore target of a real incident.
@@ -37,12 +39,38 @@ if [ -z "${DATABASE_URL:-}" ]; then
 fi
 
 redact() { sed -E 's#://([^:/@]+):[^@]*@#://\1:***@#'; }
+urldecode() { local s="${1//+/ }"; printf '%b' "${s//%/\\x}"; }
 
 SRC_URL="${DATABASE_URL%%\?*}"           # drop ?schema=public and friends
 BASE_URL="${SRC_URL%/*}"                 # postgresql://user[:pass]@host:port
 SRC_DB="${SRC_URL##*/}"
+
+# Split the URL into libpq environment variables so psql/pg_dump/pg_restore never receive the password as an argument.
+# Only PGUSER/PGPASSWORD/PGHOST/PGPORT are exported; the database is always passed explicitly with -d/--dbname.
+AUTHORITY="${BASE_URL#*://}"             # user[:pass]@host[:port]  or  host[:port]
+if [[ "$AUTHORITY" == *@* ]]; then
+  USERINFO="${AUTHORITY%@*}"
+  HOSTPORT="${AUTHORITY##*@}"
+  export PGUSER; PGUSER="$(urldecode "${USERINFO%%:*}")"
+  if [[ "$USERINFO" == *:* ]]; then export PGPASSWORD; PGPASSWORD="$(urldecode "${USERINFO#*:}")"; fi
+else
+  HOSTPORT="$AUTHORITY"
+fi
+export PGHOST="${HOSTPORT%%:*}"
+if [[ "$HOSTPORT" == *:* ]]; then export PGPORT="${HOSTPORT##*:}"; else export PGPORT="${PGPORT:-5432}"; fi
+unset AUTHORITY USERINFO HOSTPORT
+
 STAMP="$(date -u +%Y%m%d%H%M%S)"
 SCRATCH_DB="${SCRATCH_DB:-bolar_restore_${STAMP}}"
+# The scratch name is spliced into SQL identifiers and a connection string: allow only a plain identifier.
+if ! [[ "$SCRATCH_DB" =~ ^[a-z][a-z0-9_]{0,62}$ ]]; then
+  echo "[restore-drill] SCRATCH_DB must match ^[a-z][a-z0-9_]{0,62}$ (got: ${SCRATCH_DB})" >&2
+  exit 2
+fi
+if ! [[ "$SRC_DB" =~ ^[A-Za-z0-9_-]{1,63}$ ]]; then
+  echo "[restore-drill] source database name must be a plain identifier (got: ${SRC_DB})" >&2
+  exit 2
+fi
 SCRATCH_URL="${BASE_URL}/${SCRATCH_DB}"
 WORK="$(mktemp -d)"
 DUMP="${WORK}/${SRC_DB}-${STAMP}.dump"
@@ -53,7 +81,7 @@ cleanup() {
   if [ "$KEEP" -eq 1 ]; then
     echo "[restore-drill] keeping scratch database ${SCRATCH_DB} (drop it with: dropdb ${SCRATCH_DB})"
   else
-    psql "${BASE_URL}/postgres" -qAtc "DROP DATABASE IF EXISTS \"${SCRATCH_DB}\" WITH (FORCE)" >/dev/null 2>&1 || true
+    psql -d postgres -qAtc "DROP DATABASE IF EXISTS \"${SCRATCH_DB}\" WITH (FORCE)" >/dev/null 2>&1 || true
     echo "[restore-drill] scratch database ${SCRATCH_DB} dropped"
   fi
   rm -rf "$WORK"
@@ -77,20 +105,20 @@ timed() { # timed <label> <command...>; prints the phase duration and propagates
 
 echo "[restore-drill] source   $(echo "$SRC_URL" | redact)"
 echo "[restore-drill] scratch  $(echo "$SCRATCH_URL" | redact)"
-echo "[restore-drill] server   $(psql "${BASE_URL}/postgres" -qAtc 'show server_version')"
+echo "[restore-drill] server   $(psql -d postgres -qAtc 'show server_version')"
 
-psql "$SRC_URL" -qAtc "$ROWCOUNT_SQL" > "${WORK}/source.counts"
+psql -d "$SRC_DB" -qAtc "$ROWCOUNT_SQL" > "${WORK}/source.counts"
 SRC_TABLES=$(wc -l < "${WORK}/source.counts")
 SRC_ROWS=$(awk -F= '{ s += $2 } END { print s + 0 }' "${WORK}/source.counts")
 echo "[restore-drill] source has ${SRC_TABLES} tables and ${SRC_ROWS} rows"
 
-timed "pg_dump (custom format)" pg_dump --format=custom --no-owner --no-privileges --file "$DUMP" "$SRC_URL"
+timed "pg_dump (custom format)" pg_dump --format=custom --no-owner --no-privileges --file "$DUMP" --dbname "$SRC_DB"
 echo "[restore-drill] dump size $(du -h "$DUMP" | cut -f1)"
 
-timed "create scratch database" psql "${BASE_URL}/postgres" -v ON_ERROR_STOP=1 -qAtc "CREATE DATABASE \"${SCRATCH_DB}\""
-timed "pg_restore into scratch" pg_restore --no-owner --no-privileges --exit-on-error --dbname "$SCRATCH_URL" "$DUMP"
+timed "create scratch database" psql -d postgres -v ON_ERROR_STOP=1 -qAtc "CREATE DATABASE \"${SCRATCH_DB}\""
+timed "pg_restore into scratch" pg_restore --no-owner --no-privileges --exit-on-error --dbname "$SCRATCH_DB" "$DUMP"
 
-psql "$SCRATCH_URL" -qAtc "$ROWCOUNT_SQL" > "${WORK}/scratch.counts"
+psql -d "$SCRATCH_DB" -qAtc "$ROWCOUNT_SQL" > "${WORK}/scratch.counts"
 if diff -u "${WORK}/source.counts" "${WORK}/scratch.counts" > "${WORK}/counts.diff"; then
   echo "[restore-drill] row counts match on all ${SRC_TABLES} tables (${SRC_ROWS} rows)"
 else

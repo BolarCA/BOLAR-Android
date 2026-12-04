@@ -7,7 +7,7 @@ import { usePagedList } from './iam';
 export type { ApplicationDto, ApplicationDetailDto, ScreeningOrderDto, AdverseActionDto, ScreeningResultResponseDto };
 export interface LookupsDto { properties: { id: string; name: string; city: string; state: string }[]; applicants: { id: string; displayName: string; status: string }[] }
 
-export const useApplications = (filters: { status?: string; propertyId?: string } = {}) => usePagedList<ApplicationDto>(['applications'], '/applications', filters);
+export const useApplications = (filters: { status?: string; propertyId?: string } = {}, enabled = true) => usePagedList<ApplicationDto>(['applications'], '/applications', filters, enabled);
 export const useApplication = (id: string | null) => useQuery({ queryKey: ['application', id], queryFn: () => api<ApplicationDetailDto>(`/applications/${id}`), enabled: Boolean(id) });
 export const useApplicationLookups = (enabled = true) => useQuery({ queryKey: ['application-lookups'], queryFn: () => api<LookupsDto>('/applications/lookups'), enabled });
 export const useScreeningResult = (orderId: string | null) => useQuery({ queryKey: ['screening-result', orderId], queryFn: () => api<ScreeningResultResponseDto>(`/screening-orders/${orderId}/result`, { purpose: 'lease_administration' }), enabled: Boolean(orderId), retry: false });

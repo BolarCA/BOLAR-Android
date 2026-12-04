@@ -28,7 +28,7 @@ export function usePagedList<T>(key: unknown[], path: string, params: Record<str
 
 export const useUsers = (params: { status?: string; q?: string } = {}) => usePagedList<UserDto>(['users'], '/users', params);
 export const useInvitations = () => usePagedList<InvitationDto>(['invitations'], '/invitations');
-export const useSensitiveAccessRequests = (params: { status?: string; mine?: string } = {}) => usePagedList<SensitiveAccessDto>(['sensitive-access'], '/sensitive-access/requests', params);
+export const useSensitiveAccessRequests = (params: { status?: string; mine?: string } = {}, enabled = true) => usePagedList<SensitiveAccessDto>(['sensitive-access'], '/sensitive-access/requests', params, enabled);
 export const useAudit = (params: Record<string, string | undefined> = {}) => usePagedList<AuditDto>(['audit'], '/audit', params);
 export const useOrgs = () => usePagedList<OrgDto>(['orgs'], '/orgs');
 export const useHealth = () => useQuery({ queryKey: ['health'], queryFn: () => api<{ status: string; checks: Record<string, string>; version: string }>('/health'), refetchInterval: 30_000 });

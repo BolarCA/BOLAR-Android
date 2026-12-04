@@ -3,7 +3,9 @@ import { useEffect, useState } from 'react';
 import { useCan } from '@/lib/auth';
 import { ApiError } from '@/lib/api-client';
 import { REASON_CODES, useAdverseAction, useApplication, useApplicationAction, useApplicationLookups, useApplications, useCreateApplication, useDecideApplication, useRunScreening, useScreeningResult, type AdverseActionDto, type ApplicationDto, type ScreeningOrderDto } from '@/lib/hooks/screening';
+import { useDocuments } from '@/lib/hooks/document';
 import { Alert, Button, Card, Drawer, Modal, PageHeader, Select, Table, statusTone } from '@/components/ui';
+import { UploadDrawer } from '@/components/documents/upload-drawer';
 import { Pill } from './pill';
 import { StateView } from '@/components/ui/state-view';
 
@@ -80,7 +82,7 @@ function ApplicationDrawer({ id, onClose }: { id: string; onClose: () => void })
             <Card title="Workflow">
               <div className="flex flex-wrap gap-2">
                 {canWrite && a.status === 'draft' && <Button loading={act.isPending} onClick={() => act.mutate({ id: a.id, action: 'submit' })}>Submit application</Button>}
-                {canWrite && ['submitted', 'screening', 'review'].includes(a.status) && !consented && <Button variant="secondary" loading={act.isPending} onClick={() => act.mutate({ id: a.id, action: 'consent', body: { consentDocumentId: 'consent-form-on-file' } })}>Record applicant consent</Button>}
+                {canWrite && ['submitted', 'screening', 'review'].includes(a.status) && !consented && <ConsentCapture applicationId={a.id} />}
                 {canOrder && a.status === 'submitted' && <Button loading={act.isPending} onClick={() => act.mutate({ id: a.id, action: 'screening-orders', body: {} })}>Order screening</Button>}
                 {canOrder && latestOrder?.status === 'ordered' && <Button loading={run.isPending} onClick={() => run.mutate(latestOrder.id)}>Run screening (mock provider)</Button>}
                 {canDecide && a.status === 'review' && <Button onClick={() => setDeciding(true)}>Record decision</Button>}
@@ -103,6 +105,34 @@ function ApplicationDrawer({ id, onClose }: { id: string; onClose: () => void })
         )}
       </StateView>
     </Drawer>
+  );
+}
+
+/**
+ * FCRA §604 consent is evidence, not a click: the consent recorded on the order must point at the signed consent form
+ * stored against the application (category `id` or `general`). The picker lists those documents and offers the upload
+ * drawer when none exists; no placeholder id is ever sent.
+ */
+const CONSENT_CATEGORIES = ['id', 'general'];
+function ConsentCapture({ applicationId }: { applicationId: string }) {
+  const act = useApplicationAction();
+  const docs = useDocuments({ ownerType: 'application', ownerId: applicationId });
+  const [docId, setDocId] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const candidates = (docs.data?.pages.flatMap((p) => p.items) ?? []).filter((d) => CONSENT_CATEGORIES.includes(d.category));
+  const selected = docId || (candidates.length === 1 ? candidates[0]!.id : '');
+  return (
+    <div className="flex w-full flex-wrap items-end gap-2" data-testid="consent-capture">
+      <div className="min-w-64 flex-1">
+        <Select id={`consent-doc-${applicationId}`} label="Signed consent form" value={selected} onChange={(e) => setDocId(e.target.value)} disabled={docs.isLoading}>
+          <option value="">{docs.isLoading ? 'Loading documents…' : candidates.length ? 'Select the signed consent form' : 'No consent form uploaded yet'}</option>
+          {candidates.map((d) => <option key={d.id} value={d.id}>{d.title} · {d.category} · {new Date(d.createdAt).toLocaleDateString()}</option>)}
+        </Select>
+      </div>
+      <Button variant="secondary" disabled={!selected} loading={act.isPending} onClick={() => selected && act.mutate({ id: applicationId, action: 'consent', body: { consentDocumentId: selected } })}>Record applicant consent</Button>
+      <Button variant="ghost" onClick={() => setUploading(true)}>Upload consent form</Button>
+      <UploadDrawer open={uploading} onClose={() => { setUploading(false); void docs.refetch(); }} defaults={{ ownerType: 'application', ownerId: applicationId }} />
+    </div>
   );
 }
 

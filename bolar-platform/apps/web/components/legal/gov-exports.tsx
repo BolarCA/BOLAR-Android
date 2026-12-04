@@ -10,10 +10,10 @@ import { fmtDateTime, humanize, shortId } from './util';
 export function GovExports() {
   const canRequest = useCan('export:request');
   const q = useExports({}, canRequest);
-  if (!canRequest) return <Alert tone="info" title="No export access">Your role cannot request or download exports.</Alert>;
+  if (!canRequest) return <Alert tone="info" title="No export access">Your role cannot download exports.</Alert>;
   return (
     <>
-      <PageHeader title="Exports" description="Each export is a signed manifest (files, hashes, audit events, filters, redaction, reviewer). Downloads are short-lived links and every download is audited." />
+      <PageHeader title="Exports" description="Exports are produced only for agency requests that counsel has approved; this portal cannot request packets for other records. Each export is a signed manifest (files, hashes, audit events, filters, redaction, reviewer). Downloads are short-lived links and every download is audited." />
       <StateView isLoading={q.isLoading} error={q.error} data={q.data} isEmpty={(d) => d.pages.every((p) => p.items.length === 0)} empty={{ title: 'No exports yet', description: 'Exports appear after counsel approves a request and the packet job completes.' }} onRetry={() => void q.refetch()}>
         {(d) => (
           <>

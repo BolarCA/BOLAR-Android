@@ -8,7 +8,7 @@ export type { ComplianceRuleDto, RuleEvaluationDto, EvaluateRulesResponseDto, Ju
 
 export interface EvaluationFilters { severity?: string; domain?: string; result?: string; reviewed?: 'true' | 'false'; resourceType?: string; resourceId?: string }
 
-export const useEvaluations = (filters: EvaluationFilters = {}) => usePagedList<RuleEvaluationDto>(['rule-evaluations'], '/rules/evaluations', filters as Record<string, string | undefined>);
+export const useEvaluations = (filters: EvaluationFilters = {}, enabled = true) => usePagedList<RuleEvaluationDto>(['rule-evaluations'], '/rules/evaluations', filters as Record<string, string | undefined>, enabled);
 export const useRules = (filters: { jurisdiction?: string; domain?: string; status?: string } = {}) => usePagedList<ComplianceRuleDto>(['compliance-rules'], '/rules', filters);
 export const useJurisdiction = (propertyId: string | undefined) =>
   useQuery({ queryKey: ['jurisdiction', propertyId], queryFn: () => api<JurisdictionResolutionDto>(`/jurisdiction/resolve?propertyId=${encodeURIComponent(propertyId!)}`), enabled: Boolean(propertyId) });

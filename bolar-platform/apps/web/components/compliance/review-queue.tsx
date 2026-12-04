@@ -6,6 +6,7 @@ import { dueTone, resourceHref, severityTone, useEvaluations, useResolveEvaluati
 import { Alert, Button, Drawer, Modal, PageHeader, Select, Table, statusTone } from '@/components/ui';
 import { Pill } from './pill';
 import { StateView } from '@/components/ui/state-view';
+import { SourceLink } from './source-link';
 
 const SEVERITIES = ['', 'critical', 'high', 'medium', 'low'];
 const DOMAINS = ['', 'rent', 'deposit', 'screening', 'notice', 'fair_housing', 'soi', 'privacy', 'maintenance'];
@@ -89,7 +90,7 @@ export function EvidenceDrawer({ item, onClose }: { item: RuleEvaluationDto | nu
           <section><h3 className="mb-1 font-semibold">Conditions matched</h3><ul className="list-disc space-y-1 pl-5">{(ev.conditionsMatched ?? []).map((c, i) => <li key={i}><code className="text-xs">{c}</code></li>)}</ul></section>
           {ev.matchedTerms && ev.matchedTerms.length > 0 && <section><h3 className="mb-1 font-semibold">Matched terms</h3><div className="flex flex-wrap gap-1">{ev.matchedTerms.map((t) => <Pill key={t} tone="warning">{t}</Pill>)}</div></section>}
           <section><h3 className="mb-1 font-semibold">Facts used</h3><dl className="grid grid-cols-2 gap-x-4 gap-y-1">{Object.entries(ev.facts ?? {}).map(([k, v]) => <div key={k} className="contents"><dt className="text-muted">{k}</dt><dd className="break-all font-mono text-xs">{typeof v === 'string' ? v : JSON.stringify(v)}</dd></div>)}</dl></section>
-          <section><h3 className="mb-1 font-semibold">Source</h3>{item.sourceUrl ? <a className="break-all text-cobalt-600 underline" href={item.sourceUrl} target="_blank" rel="noreferrer">{item.sourceUrl}</a> : <span className="text-muted">No source linked</span>}</section>
+          <section><h3 className="mb-1 font-semibold">Source</h3>{item.sourceUrl ? <SourceLink url={item.sourceUrl} label={item.sourceUrl} showHost={false} className="break-all text-cobalt-600 underline" /> : <span className="text-muted">No source linked</span>}</section>
           <p className="text-xs text-muted">Resource: {item.resourceType} {item.resourceId} · Raised {new Date(item.createdAt).toLocaleString()} · Due {new Date(item.dueAt).toLocaleDateString()}</p>
         </div>
       )}

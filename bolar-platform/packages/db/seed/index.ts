@@ -102,7 +102,10 @@ export async function seedBase() {
     if (!existing) await prisma.retentionPolicy.create({ data: { ...r } });
   }
 
-  // Starter compliance rules (Day 41-44) - versioned, source-linked, counsel review required before activation in prod
+  // Starter compliance rules (Day 41-44) - versioned, source-linked. They are seeded as drafts: activation is the
+  // second-person step the API enforces (author != approver), so the base seed never puts a rule into force by itself.
+  // SEED_ACTIVATE_RULES=1 activates them for local development; the demo seed activates them because it is synthetic.
+  const activateRules = process.env.SEED_ACTIVATE_RULES === '1';
   const rules = [
     { key: 'us.fcra.consent_before_screening', jurisdiction: 'US', domain: 'screening', title: 'Consent required before screening order', description: 'A screening order cannot be placed without recorded applicant consent (FCRA §604).', severity: 'critical', action: 'block', conditions: { all: [{ field: 'consentAt', op: 'is_null' }] }, sourceUrl: 'https://www.ftc.gov/legal-library/browse/statutes/fair-credit-reporting-act' },
     { key: 'us.fcra.adverse_action_waiting_period', jurisdiction: 'US', domain: 'screening', title: 'Pre-adverse waiting period', description: 'Final adverse action requires a waiting period (industry standard 5 business days) after the pre-adverse notice.', severity: 'high', action: 'block', conditions: { all: [{ field: 'daysSincePreAdverse', op: 'lt', value: 5 }] }, sourceUrl: 'https://www.ftc.gov/legal-library/browse/statutes/fair-credit-reporting-act' },
@@ -113,14 +116,20 @@ export async function seedBase() {
     { key: 'us-tx.deposit.return_30_days', jurisdiction: 'US-TX', domain: 'deposit', title: 'Texas deposit return within 30 days', description: 'Deposit accounting must be returned within 30 days of move-out (Tex. Prop. Code §92.103).', severity: 'high', action: 'warn', conditions: { all: [{ field: 'daysSinceMoveOut', op: 'gt', value: 30 }, { field: 'depositReturned', op: 'eq', value: false }] }, sourceUrl: 'https://statutes.capitol.texas.gov/Docs/PR/htm/PR.92.htm' },
     { key: 'us.notice.entry_24h', jurisdiction: 'US', domain: 'notice', title: 'Entry notice lead time', description: 'Non-emergency entry notices with less than 24 hours lead time are blocked.', severity: 'medium', action: 'block', conditions: { all: [{ field: 'entryLeadHours', op: 'lt', value: 24 }, { field: 'emergency', op: 'eq', value: false }] }, sourceUrl: 'https://www.hud.gov/topics/rental_assistance/tenantrights' },
   ];
+  let drafted = 0;
   for (const r of rules) {
     const existing = await prisma.complianceRule.findFirst({ where: { key: r.key, version: 1 } });
     if (!existing) {
-      await prisma.complianceRule.create({ data: { ...r, version: 1, effectiveFrom: r.effectiveFrom ?? new Date('2020-01-01'), status: 'active', approvedBy: admin.id } });
+      await prisma.complianceRule.create({ data: { ...r, version: 1, effectiveFrom: r.effectiveFrom ?? new Date('2020-01-01'), ...(activateRules ? { status: 'active', approvedBy: admin.id } : { status: 'draft', approvedBy: null }) } });
+      if (!activateRules) drafted++;
     }
   }
+  if (drafted > 0) console.info(`[seed] ${drafted} starter compliance rule(s) seeded as draft; activate them through the API (second approver) or re-run with SEED_ACTIVATE_RULES=1 for local development`);
   return { platform, org, admin };
 }
+
+/** Keys of the starter rules seeded by `seedBase` (used by the demo seed to activate them in synthetic environments). */
+export const STARTER_RULE_KEYS = ['us.fcra.consent_before_screening', 'us.fcra.adverse_action_waiting_period', 'us.fair_housing.protected_class_language', 'us.soi.voucher_refusal', 'us-ca.deposit.max_one_month', 'us-ca.late_fee.reasonable', 'us-tx.deposit.return_30_days', 'us.notice.entry_24h'] as const;
 
 async function ensureRole(tenantOrgId: string, userId: string, role: Role, scopeType: string, scopeId: string | null) {
   const existing = await prisma.roleAssignment.findFirst({ where: { tenantOrgId, userId, role, scopeType, scopeId, revokedAt: null } });

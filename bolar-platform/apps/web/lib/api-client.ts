@@ -28,10 +28,15 @@ export class ApiError extends Error {
   get isNotFound() { return this.status === 404; }
 }
 
-export function setTokens(t: { accessToken: string; refreshToken?: string } | null, orgSlug?: string) {
+/**
+ * Install a token pair. `persist: false` keeps the pair in memory only (no session flag), which is how a login that still
+ * owes an MFA code is held: a reload or a new tab cannot resume it, so the step-up cannot be skipped by navigating away.
+ */
+export function setTokens(t: { accessToken: string; refreshToken?: string } | null, orgSlug?: string, opts: { persist?: boolean } = {}) {
   accessToken = t?.accessToken ?? null;
   try {
-    if (t) { localStorage.setItem(SESSION_FLAG, '1'); if (orgSlug) localStorage.setItem(ORG_KEY, orgSlug); }
+    if (t && opts.persist !== false) { localStorage.setItem(SESSION_FLAG, '1'); if (orgSlug) localStorage.setItem(ORG_KEY, orgSlug); }
+    else if (t) { localStorage.removeItem(SESSION_FLAG); if (orgSlug) localStorage.setItem(ORG_KEY, orgSlug); }
     else { localStorage.removeItem(SESSION_FLAG); localStorage.removeItem(ORG_KEY); localStorage.removeItem(ACT_AS_KEY); localStorage.removeItem('bolar.refreshToken'); }
   } catch { /* storage unavailable (private mode); session stays in memory */ }
 }
@@ -41,6 +46,12 @@ export function getActAsOrg(): string | null {
 export function setActAsOrg(slug: string | null) {
   try { if (slug) localStorage.setItem(ACT_AS_KEY, slug); else localStorage.removeItem(ACT_AS_KEY); } catch { /* storage unavailable */ }
 }
+/**
+ * A sign-in always starts in the user's home org: a stale act-as target left by a previous platform user on the same
+ * browser would otherwise be sent as X-Tenant-Org with the new user's token (403 on /me for a non-platform user, a silent
+ * resumed impersonation for a platform one).
+ */
+export function clearActAsOrg() { setActAsOrg(null); }
 /** Whether a session was started in this browser (the refresh cookie itself is not readable from scripts). */
 export function hasSession(): boolean {
   try { return localStorage.getItem(SESSION_FLAG) === '1'; } catch { return false; }

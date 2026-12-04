@@ -6,6 +6,7 @@ import { severityTone, useCreateRule, useNewRuleVersion, usePreviewEvaluate, use
 import { Alert, Button, Card, Drawer, Input, PageHeader, Select, statusTone } from '@/components/ui';
 import { Pill } from './pill';
 import { StateView } from '@/components/ui/state-view';
+import { SourceLink } from './source-link';
 
 const DOMAINS = ['rent', 'deposit', 'screening', 'notice', 'fair_housing', 'soi', 'privacy', 'maintenance'];
 const SEVERITIES = ['low', 'medium', 'high', 'critical'];
@@ -45,7 +46,7 @@ export function RulesAdmin() {
                           <li key={r.id} className="flex flex-wrap items-start justify-between gap-3 p-3 text-sm">
                             <div className="min-w-0 flex-1">
                               <p className="font-medium">{r.title} <span className="text-muted">v{r.version}</span></p>
-                              <p className="text-xs text-muted"><code>{r.key}</code> · effective {new Date(r.effectiveFrom).toLocaleDateString()}{r.effectiveTo ? ` to ${new Date(r.effectiveTo).toLocaleDateString()}` : ''}{r.sourceUrl && <> · <a className="text-cobalt-600 underline" href={r.sourceUrl} target="_blank" rel="noreferrer">source</a></>}</p>
+                              <p className="text-xs text-muted"><code>{r.key}</code> · effective {new Date(r.effectiveFrom).toLocaleDateString()}{r.effectiveTo ? ` to ${new Date(r.effectiveTo).toLocaleDateString()}` : ''}{r.sourceUrl && <> · <SourceLink url={r.sourceUrl} /></>}</p>
                               <div className="mt-1 flex flex-wrap gap-1"><Pill tone={statusTone(r.status)}>{r.status}</Pill><Pill tone={severityTone(r.severity)}>{r.severity}</Pill><Pill tone={statusTone(r.action)}>{r.action}</Pill></div>
                             </div>
                             <div className="flex flex-wrap gap-1">
@@ -107,7 +108,7 @@ function RuleEditor({ base, onClose }: { base: ComplianceRuleDto | null; onClose
         </div>
         <Input label="Title" required value={title} onChange={(e) => setTitle(e.target.value)} />
         <label className="block text-sm"><span className="mb-1 block font-medium text-navy-900">Description</span><textarea required value={description} onChange={(e) => setDescription(e.target.value)} className="min-h-20 w-full rounded-lg border border-line bg-surface p-3 text-base" /></label>
-        <Input label="Source URL" type="url" value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)} hint="Statute, regulation or guidance this rule implements" />
+        <Input label="Source URL" type="url" pattern="https?://.*" value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)} hint="Statute, regulation or guidance this rule implements (http or https link)" />
         <label className="block text-sm"><span className="mb-1 block font-medium text-navy-900">Conditions (JSON)</span><textarea value={conditions} onChange={(e) => setConditions(e.target.value)} spellCheck={false} className="min-h-40 w-full rounded-lg border border-line bg-surface p-3 font-mono text-xs" aria-invalid={Boolean(cond.error)} />{cond.error && <span role="alert" className="mt-1 block text-xs text-danger-600">{cond.error}</span>}</label>
         <Card title="Preview against sample facts">
           <label className="block text-sm"><span className="mb-1 block font-medium text-navy-900">Sample facts (JSON)</span><textarea value={facts} onChange={(e) => setFacts(e.target.value)} spellCheck={false} className="min-h-24 w-full rounded-lg border border-line bg-surface p-3 font-mono text-xs" />{fct.error && <span role="alert" className="mt-1 block text-xs text-danger-600">{fct.error}</span>}</label>

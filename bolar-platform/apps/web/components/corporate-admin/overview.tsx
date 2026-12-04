@@ -8,8 +8,10 @@ import { Badge, Button, Card, KpiCard, PageHeader, Table, statusTone } from '@/c
 import { StateView } from '@/components/ui/state-view';
 
 /**
- * Corporate tenant admin (blueprint p44): employee housing at a glance. The API scopes leases to the ones the
- * business account is a party to and tenant profiles to the org, so this screen reads existing endpoints only.
+ * Corporate tenant admin (blueprint p44): employee housing at a glance. This screen reads existing endpoints only. The API
+ * scopes these lists to the organization the corporate admin belongs to, not yet to the business account's own leases
+ * (a business-account party model is pending), so the copy below says "your organization" rather than promising a
+ * per-sponsor view.
  */
 export function CorporateOverview() {
   const { me } = useAuth();
@@ -26,7 +28,7 @@ export function CorporateOverview() {
   const monthly = activeLeases.reduce((n, l) => n + l.rentCents, 0);
   return (
     <>
-      <PageHeader title="Corporate housing overview" description={`Employee housing managed for ${me?.org.name ?? 'your organization'}: occupants, the leases that house them and the documents behind each placement.`} actions={<Link href="/corporate-admin/occupants"><Button variant="secondary">Occupants</Button></Link>} />
+      <PageHeader title="Corporate housing overview" description={`Housing records visible to ${me?.org.name ?? 'your organization'}: occupant profiles, leases and the documents shared with the organization. Lists are scoped to the organization; a per-sponsor view of only your business account's leases is not yet available.`} actions={<Link href="/corporate-admin/occupants"><Button variant="secondary">Occupants</Button></Link>} />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <KpiCard label="Occupants" value={canProfiles ? (occupants.data ? occupantRows.length : '…') : '—'} hint={`${occupantRows.filter((o) => o.status === 'active').length} housed`} tone="info" />
         <KpiCard label="Corporate accounts" value={canProfiles ? (corporate.data ? corporate.data.pages.reduce((n, p) => n + p.items.length, 0) : '…') : '—'} hint="sponsor profiles" />
@@ -36,13 +38,13 @@ export function CorporateOverview() {
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
         <Card title="Occupants" actions={<Link href="/corporate-admin/occupants" className="text-sm text-cobalt-600 underline">All occupants</Link>}>
           <StateView isLoading={occupants.isLoading} error={occupants.error} data={occupants.data} isEmpty={(d) => d.pages.every((p) => p.items.length === 0)} onRetry={() => void occupants.refetch()}
-            empty={{ title: 'No occupants yet', description: 'Occupants appear here once your property manager links employees to a corporate lease.' }}>
+            empty={{ title: 'No occupants yet', description: 'Occupant profiles in your organization appear here once your property manager creates them.' }}>
             {() => <OccupantTable rows={occupantRows.slice(0, 8)} />}
           </StateView>
         </Card>
         <Card title="Leases">
           <StateView isLoading={leases.isLoading} error={leases.error} data={leases.data} isEmpty={(d) => d.pages.every((p) => p.items.length === 0)} onRetry={() => void leases.refetch()}
-            empty={{ title: 'No leases yet', description: 'Leases where your business account is the sponsor will be listed with their status and monthly rent.' }}>
+            empty={{ title: 'No leases yet', description: 'Leases in your organization will be listed with their status and monthly rent.' }}>
             {() => <Table<LeaseDto> caption="Corporate leases" rows={leaseRows.slice(0, 8)} columns={[
               { key: 'unit', header: 'Unit', render: (l) => <div><p className="font-medium">{l.property.name}</p><p className="text-xs text-muted">Unit {l.unit.unitNumber} · {l.property.city}, {l.property.state}</p></div> },
               { key: 'status', header: 'Status', render: (l) => <Badge tone={statusTone(l.status)}>{l.status}</Badge> },
@@ -83,9 +85,9 @@ export function CorporateOccupants() {
   const occupants = useTenantProfiles({ kind: 'occupant' }, canProfiles);
   return (
     <>
-      <PageHeader title="Occupants" description="Employees housed under your corporate leases. Contact details beyond name and email require an approved purpose." />
+      <PageHeader title="Occupants" description="Occupant profiles in your organization. Contact details beyond name and email require an approved purpose." />
       <StateView isLoading={occupants.isLoading} error={occupants.error} data={occupants.data} isEmpty={(d) => d.pages.every((p) => p.items.length === 0)} onRetry={() => void occupants.refetch()}
-        empty={{ title: 'No occupants yet', description: 'Occupants appear here once your property manager links employees to a corporate lease.' }}>
+        empty={{ title: 'No occupants yet', description: 'Occupant profiles in your organization appear here once your property manager creates them.' }}>
         {(d) => (
           <>
             <OccupantTable rows={d.pages.flatMap((p) => p.items)} />

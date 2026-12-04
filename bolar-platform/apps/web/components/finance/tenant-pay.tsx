@@ -6,7 +6,12 @@ import { Alert, Badge, Button, Card, Drawer, Input, KpiCard, PageHeader, Select,
 import { financeTone as statusTone } from '@/lib/hooks/finance';
 import { EmptyState, StateView } from '@/components/ui/state-view';
 
-/** Resident "Pay rent" (Day 39): balance from open invoices, mock card/ACH form -> POST /payments with an idempotency key, history. */
+/**
+ * Resident "Pay rent" (Day 39): balance from open invoices, a payment-method reference -> POST /payments with an
+ * idempotency key, history. Card and bank numbers are never typed into this page: the payment provider's own hosted
+ * field tokenizes them and only the resulting reference (`pm_…` / `ba_…`) reaches BOLAR, which keeps the web app out of
+ * PCI scope. In mock mode the reference is a sandbox token.
+ */
 export function TenantPay() {
   const invoices = useInvoices();
   const payments = usePayments();
@@ -60,16 +65,21 @@ export function TenantPay() {
   );
 }
 
+/** Sandbox tokens the mock provider accepts; a real provider's hosted field returns the `pm_…` / `ba_…` reference instead. */
+const SANDBOX_REFERENCE: Record<'card' | 'ach', string> = { card: 'pm_mock_card_4242', ach: 'ba_mock_6789' };
+const REFERENCE_PATTERN = /^(pm|ba|src|tok)_[A-Za-z0-9_]{4,120}$/;
+
 function PayDrawer({ invoice, onClose }: { invoice: InvoiceDto | null; onClose: () => void }) {
   const pay = useCreatePayment();
   const [method, setMethod] = useState<'card' | 'ach'>('card');
   const [amount, setAmount] = useState('');
-  const [card, setCard] = useState('4242 4242 4242 4242');
-  const [account, setAccount] = useState('000123456789');
+  const [reference, setReference] = useState(SANDBOX_REFERENCE.card);
   // One idempotency key per attempt: a retry of the same attempt replays the same payment instead of charging twice.
+  // The key is renewed after every failed attempt, because the API refuses a reused key with a different payload.
   const [key, setKey] = useState(() => newIdempotencyKey());
   const amountCents = Math.round(Number(amount || (invoice ? invoice.balanceCents / 100 : 0)) * 100);
   const reset = () => { pay.reset(); setAmount(''); setKey(newIdempotencyKey()); };
+  const referenceOk = REFERENCE_PATTERN.test(reference.trim());
   if (!invoice) return null;
   return (
     <Drawer open onClose={() => { reset(); onClose(); }} title={`Pay ${invoice.number}`}>
@@ -92,25 +102,18 @@ function PayDrawer({ invoice, onClose }: { invoice: InvoiceDto | null; onClose: 
         </div>
       )}
       {!pay.isSuccess && (
-        <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); pay.mutate({ invoiceId: invoice.id, amountCents, method, paymentMethodRef: method === 'card' ? `pm_mock_card_${card.replace(/\s+/g, '').slice(-4)}` : `ba_mock_${account.slice(-4)}`, idempotencyKey: key }); }}>
+        <form className="space-y-4" onSubmit={(e) => {
+          e.preventDefault();
+          if (!referenceOk) return;
+          pay.mutate({ invoiceId: invoice.id, amountCents, method, paymentMethodRef: reference.trim(), idempotencyKey: key }, { onError: () => setKey(newIdempotencyKey()) });
+        }}>
           <p className="text-sm text-muted">Balance due {fmtCents(invoice.balanceCents)} · due {fmtDate(invoice.dueDate)}</p>
           <Input label="Amount (USD)" type="number" step="0.01" min="0.01" max={(invoice.balanceCents / 100).toFixed(2)} value={amount || (invoice.balanceCents / 100).toFixed(2)} onChange={(e) => setAmount(e.target.value)} required hint="You can pay part of the balance." />
-          <Select label="Payment method" value={method} onChange={(e) => setMethod(e.target.value as 'card' | 'ach')}><option value="card">Card</option><option value="ach">Bank account (ACH)</option></Select>
-          {method === 'card' ? (
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="sm:col-span-2"><Input label="Card number" inputMode="numeric" autoComplete="cc-number" value={card} onChange={(e) => setCard(e.target.value)} required hint="Sandbox only. Use 4242 4242 4242 4242." /></div>
-              <Input label="Expiry (MM/YY)" placeholder="12/30" autoComplete="cc-exp" required defaultValue="12/30" />
-              <Input label="Security code" inputMode="numeric" autoComplete="cc-csc" required defaultValue="123" />
-            </div>
-          ) : (
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Input label="Routing number" inputMode="numeric" required defaultValue="110000000" />
-              <Input label="Account number" inputMode="numeric" value={account} onChange={(e) => setAccount(e.target.value)} required />
-            </div>
-          )}
-          {pay.isError && <Alert tone="danger" title={pay.error instanceof ApiError ? pay.error.message : 'Payment could not be submitted'} />}
-          <div className="flex gap-2"><Button type="submit" loading={pay.isPending}>Pay {fmtCents(amountCents)}</Button><Button type="button" variant="secondary" onClick={() => { reset(); onClose(); }}>Cancel</Button></div>
-          <p className="text-xs text-muted">Card and bank details are sent to the payment provider only; BOLAR stores a reference, never the number.</p>
+          <Select label="Payment method" value={method} onChange={(e) => { const m = e.target.value as 'card' | 'ach'; setMethod(m); if (Object.values(SANDBOX_REFERENCE).includes(reference)) setReference(SANDBOX_REFERENCE[m]); }}><option value="card">Card</option><option value="ach">Bank account (ACH)</option></Select>
+          <Input label="Payment method reference" value={reference} onChange={(e) => setReference(e.target.value)} required autoComplete="off" spellCheck={false} pattern="(pm|ba|src|tok)_[A-Za-z0-9_]{4,120}" error={reference && !referenceOk ? 'Enter the token your payment provider issued (pm_…, ba_…).' : undefined} hint={method === 'card' ? 'Issued by the payment provider when you save a card with it. Sandbox token: pm_mock_card_4242.' : 'Issued by the payment provider when you link a bank account. Sandbox token: ba_mock_6789.'} />
+          {pay.isError && <Alert tone="danger" title={pay.error instanceof ApiError ? pay.error.message : 'Payment could not be submitted'}>You can correct the amount or reference and submit again.</Alert>}
+          <div className="flex gap-2"><Button type="submit" loading={pay.isPending} disabled={!referenceOk}>Pay {fmtCents(amountCents)}</Button><Button type="button" variant="secondary" onClick={() => { reset(); onClose(); }}>Cancel</Button></div>
+          <p className="text-xs text-muted">Card and bank numbers are collected by the payment provider on its own secure page, never on this one. BOLAR only stores the reference it returns.</p>
         </form>
       )}
     </Drawer>

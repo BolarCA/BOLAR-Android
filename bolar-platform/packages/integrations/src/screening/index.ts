@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { CallLog, modeFromEnv, requireEnv, type AdapterMode, type AdapterRequestContext, type ProviderAdapter } from '../adapter.js';
+import { AdapterCallError, CallLog, modeFromEnv, providerFetch, requireEnv, type AdapterMode, type AdapterRequestContext, type ProviderAdapter } from '../adapter.js';
 
 // ───────── Screening provider (TransUnion boundary, Days 43/58) ─────────
 // Raw reports are restricted data: adapters return a storageKey-ready buffer plus a minimal summary;
@@ -34,12 +34,12 @@ export class TransUnionScreeningProvider implements ScreeningProvider {
     if (!input.consentAt) throw new Error('[transunion] consent is required before ordering a report');
     // Sandbox contract placeholder: the real ShareAble/SmartMove flow is applicant-initiated; the order is
     // created here and completed through the webhook/polling path handled by the screening module.
-    const res = await fetch(`${this.mode === 'production' ? 'https://api.transunion.com' : 'https://api-sandbox.transunion.com'}/rental-screening/v1/orders`, {
+    const res = await providerFetch<{ orderId?: string; message?: string }>(this.name, `${this.mode === 'production' ? 'https://api.transunion.com' : 'https://api-sandbox.transunion.com'}/rental-screening/v1/orders`, {
       method: 'POST', headers: { Authorization: `Bearer ${this.env.TRANSUNION_API_KEY}`, 'Content-Type': 'application/json', 'X-Partner-Id': this.env.TRANSUNION_PARTNER_ID! },
       body: JSON.stringify({ applicantRef: input.applicantRef, products: input.products, consentAt: input.consentAt }),
     });
-    const json = (await res.json().catch(() => ({}))) as { orderId?: string };
-    return { externalId: json.orderId ?? `tu_${Date.now()}`, status: 'pending' };
+    if (!res.ok || !res.json?.orderId) throw new AdapterCallError(this.name, `order was not accepted (HTTP ${res.status}${res.json?.message ? `: ${res.json.message}` : ''})`, false, res.json);
+    return { externalId: res.json.orderId, status: 'pending' };
   }
 }
 

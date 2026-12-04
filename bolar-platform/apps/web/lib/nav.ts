@@ -26,7 +26,7 @@ export const PORTALS: PortalDef[] = [
   { key: 'gov', base: '/gov', title: 'Government (restricted)', description: 'Agency requests, stored data gate, exports, audit manifest, limited access.', roles: ['government'],
     nav: [{ label: 'Requests', href: '/gov' }, { label: 'Exports', href: '/gov/exports' }] },
   { key: 'compliance', base: '/compliance', title: 'Compliance', description: 'Review queue, rules, notices, remediation, evidence.', roles: ['compliance_officer', 'org_admin'],
-    nav: [{ label: 'Queue', href: '/compliance' }, { label: 'Rules', href: '/compliance/rules', permission: 'compliance:read' }, { label: 'Notices', href: '/compliance/notices', permission: 'notice:draft' }, { label: 'AI audit', href: '/compliance/ai-audit', permission: 'ai:audit' }] },
+    nav: [{ label: 'Queue', href: '/compliance' }, { label: 'Rules', href: '/compliance/rules', permission: 'compliance:read' }, { label: 'Notices', href: '/compliance/notices', permission: 'notice:approve' }, { label: 'AI audit', href: '/compliance/ai-audit', permission: 'ai:audit' }] },
 ];
 
 export function portalForPath(pathname: string): PortalDef | undefined {

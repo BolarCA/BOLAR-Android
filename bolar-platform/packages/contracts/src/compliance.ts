@@ -1,6 +1,6 @@
 // compliance contracts (Days 41-45): rule catalog, evaluator, jurisdiction resolver, fair-housing/SOI guard, review queue.
 import { z } from './openapi-zod.js';
-import { idSchema, pageOf, paginationQuery } from './common.js';
+import { httpUrlSchema, idSchema, pageOf, paginationQuery } from './common.js';
 
 export const RULE_DOMAINS = ['rent', 'deposit', 'screening', 'notice', 'fair_housing', 'soi', 'privacy', 'maintenance'] as const;
 export const RULE_SEVERITIES = ['low', 'medium', 'high', 'critical'] as const;
@@ -44,7 +44,8 @@ export const createRule = z
     jurisdiction: jurisdictionCode, domain: z.enum(RULE_DOMAINS), title: z.string().min(3).max(200), description: z.string().min(3).max(2000),
     severity: z.enum(RULE_SEVERITIES).default('medium'), action: z.enum(RULE_ACTIONS).default('warn'), conditions: ruleConditions,
     effectiveFrom: z.string().datetime({ offset: true }).or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).optional(), effectiveTo: z.string().datetime({ offset: true }).or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).nullable().optional(),
-    sourceUrl: z.string().url().max(500).nullable().optional(),
+    // http(s) only: zod's bare `.url()` accepts any parseable scheme (javascript:, data:) and the web renders this as an href.
+    sourceUrl: httpUrlSchema.max(500).nullable().optional(),
   })
   .openapi('CreateComplianceRule');
 export const newRuleVersion = createRule.omit({ key: true }).partial().openapi('NewComplianceRuleVersion');

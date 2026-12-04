@@ -33,4 +33,6 @@ COPY --from=build /app/apps/web/.next/static ./apps/web/.next/static
 COPY --from=build /app/apps/web/public ./apps/web/public
 USER node
 EXPOSE 3000
+# Readiness for compose/orchestrators: the standalone server answers the login page without a backend round-trip.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD wget -q --spider http://127.0.0.1:3000/login || exit 1
 CMD ["node", "apps/web/server.js"]

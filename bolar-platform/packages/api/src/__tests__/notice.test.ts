@@ -68,11 +68,14 @@ describe('notices (Days 43-45): template registry, guard, approval gate, send', 
   });
 
   it('author cannot approve own notice; approver can reject with a note and the drafter can reopen', async () => {
-    const o = await asUser(officer);
+    // The org admin holds both notice:draft and notice:approve (compliance officers no longer draft), so this exercises
+    // the per-user author check rather than a missing permission.
+    const o = await asUser(fx.admins.a);
     const created = await o.post('/notices').send({ kind: 'general', templateKey: 'notice.general', recipientId: recipient.id, variables: { body: 'Pool closed for maintenance Friday.' } });
     expect(created.body.bodyDraft).toBe('Pool closed for maintenance Friday.');
     await o.post(`/notices/${created.body.id}/submit`);
     expect((await o.post(`/notices/${created.body.id}/approve`)).status).toBe(403);
+    expect((await (await asUser(officer)).post('/notices').send({ kind: 'general', templateKey: 'notice.general', recipientId: recipient.id, variables: { body: 'x' } })).status).toBe(403); // reviewer role drafts nothing
     const lawyer = await createUser(fx.a, 'lawyer');
     const l = await asUser(lawyer);
     expect((await l.post(`/notices/${created.body.id}/reject`).send({ note: 'Add the reopening date.' })).body.status).toBe('rejected');

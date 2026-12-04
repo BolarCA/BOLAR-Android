@@ -3,10 +3,11 @@ import { Suspense, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/lib/auth';
 import { ApiError } from '@/lib/api-client';
+import { safeNextPath } from '@/lib/url';
 import { Button, Input, Alert } from '@/components/ui';
 
 function LoginForm() {
-  const { login, verifyMfa } = useAuth();
+  const { login, verifyMfa, logout, status } = useAuth();
   const router = useRouter();
   const params = useSearchParams();
   const [email, setEmail] = useState('');
@@ -19,8 +20,8 @@ function LoginForm() {
   const [code, setCode] = useState('');
 
   function goNext(portals: string[]) {
-    const next = params.get('next');
-    router.replace(next && next.startsWith('/') ? next : (portals[0] ?? '/'));
+    // Only a same-origin path may be used as the post-login target (no `//host`, `/\host` or absolute URLs).
+    router.replace(safeNextPath(params.get('next'), portals[0] ?? '/'));
   }
 
   async function onVerify(e: React.FormEvent) {
@@ -47,13 +48,15 @@ function LoginForm() {
     } finally { setLoading(false); }
   }
 
-  if (mfaStep) {
+  // A session that still owes its MFA code (the user navigated away mid step-up) resumes at the code prompt.
+  if (mfaStep || status === 'mfa_required') {
     return (
       <form onSubmit={onVerify} className="space-y-4" aria-describedby={error ? 'login-error' : undefined}>
         <p className="text-sm text-muted">Multi-factor verification is enabled for this account. Enter the 6-digit code from your authenticator app.</p>
         <Input label="Verification code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))} />
         {error && <div id="login-error"><Alert tone="danger" title={error} /></div>}
         <Button type="submit" className="w-full" loading={loading}>Verify and continue</Button>
+        <Button type="button" variant="ghost" className="w-full" onClick={() => void logout().then(() => { setMfaStep(false); setCode(''); setError(null); })}>Sign in as a different user</Button>
       </form>
     );
   }

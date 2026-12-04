@@ -5,7 +5,7 @@
  */
 import 'dotenv/config';
 import { prisma } from '../src/client.js';
-import { seedBase, DEMO_USERS } from './index.js';
+import { seedBase, DEMO_USERS, STARTER_RULE_KEYS } from './index.js';
 import { seedPropertyDemo } from './modules/property.js';
 import { seedTenancyDemo } from './modules/tenancy.js';
 import { seedDocumentsDemo } from './modules/documents.js';
@@ -24,6 +24,9 @@ if (process.env.NODE_ENV === 'production' && process.env.SEED_ALLOW_PRODUCTION !
 
 export async function seedDemo() {
   const { org, admin } = await seedBase();
+  // Demo environments are synthetic (this file refuses NODE_ENV=production), so the starter rules go live here; the base
+  // seed leaves them as drafts so no real environment gets rules in force without the second-person activation.
+  await prisma.complianceRule.updateMany({ where: { key: { in: [...STARTER_RULE_KEYS] }, version: 1, status: 'draft' }, data: { status: 'active', approvedBy: admin.id } });
   const users = Object.fromEntries(await Promise.all(DEMO_USERS.map(async (u) => [u.role, (await prisma.userProfile.findFirstOrThrow({ where: { tenantOrgId: org.id, email: u.email } }))] as const)));
   const subaccount = await prisma.subaccount.findFirstOrThrow({ where: { tenantOrgId: org.id } });
 
@@ -66,7 +69,8 @@ export async function seedDemo() {
 
   // Tenant profile for the demo tenant user + active lease on Maple Court 101
   const tenantProfile = (await prisma.tenantProfile.findFirst({ where: { tenantOrgId: org.id, userId: users.tenant!.id } })) ??
-    (await prisma.tenantProfile.create({ data: { tenantOrgId: org.id, userId: users.tenant!.id, displayName: 'Theo Tenant', email: 'tenant@demo.bolar.test', phone: '+15125550100', status: 'active', ssnLast4: '0000', classification: 'confidential' } }));
+    // Any profile carrying DOB/SSN data is classified restricted (same shape as Ava Applicant), so the "cleared" badge logic is consistent in demos.
+    (await prisma.tenantProfile.create({ data: { tenantOrgId: org.id, userId: users.tenant!.id, displayName: 'Theo Tenant', email: 'tenant@demo.bolar.test', phone: '+15125550100', status: 'active', ssnLast4: '0000', classification: 'restricted' } }));
   const maple = properties[0]!;
   const unit101 = maple.units[0]!;
   let lease = await prisma.lease.findFirst({ where: { tenantOrgId: org.id, unitId: unit101.id, status: 'active' } });

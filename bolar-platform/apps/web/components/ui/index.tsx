@@ -1,5 +1,5 @@
 'use client';
-import { type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, forwardRef, useEffect, useRef } from 'react';
+import { type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, forwardRef, useEffect, useId, useRef } from 'react';
 
 export function cn(...parts: (string | false | null | undefined)[]) { return parts.filter(Boolean).join(' '); }
 
@@ -23,7 +23,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonHTMLAttributes<HTMLBut
 
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement> & { label: string; error?: string; hint?: string }>(
   function Input({ label, error, hint, id, className, ...rest }, ref) {
-    const inputId = id ?? `in-${label.replace(/\s+/g, '-').toLowerCase()}`;
+    // Unique per instance: row-level forms repeat the same label many times, and label-derived ids made every label point at the first field.
+    const generated = useId();
+    const inputId = id ?? `in-${generated}`;
     return (
       <label htmlFor={inputId} className="block text-sm">
         <span className="mb-1 block font-medium text-navy-900">{label}</span>
@@ -36,7 +38,8 @@ export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
 );
 
 export function Select({ label, id, children, className, ...rest }: SelectHTMLAttributes<HTMLSelectElement> & { label: string }) {
-  const selectId = id ?? `sel-${label.replace(/\s+/g, '-').toLowerCase()}`;
+  const generated = useId();
+  const selectId = id ?? `sel-${generated}`;
   return (
     <label htmlFor={selectId} className="block text-sm">
       <span className="mb-1 block font-medium text-navy-900">{label}</span>
@@ -121,6 +124,9 @@ export function Table<T extends { id: string }>({ columns, rows, caption, onRowC
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+/** Open dialogs, innermost last. Escape and the focus trap act only on the top-most one, so a Modal inside a Drawer closes alone. */
+const dialogStack: symbol[] = [];
+
 /**
  * Dialog focus management (Day 55 a11y QA): moves focus into the panel on open, keeps Tab inside it, closes on
  * Escape and returns focus to the element that opened it. Shared by Drawer and Modal.
@@ -130,6 +136,9 @@ function useDialogFocus(onClose: () => void) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   useEffect(() => {
+    const token = Symbol('dialog');
+    dialogStack.push(token);
+    const isTop = () => dialogStack[dialogStack.length - 1] === token;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const node = panel.current;
     const focusables = () => Array.from(node?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []).filter((el) => el.offsetParent !== null || el === document.activeElement);
@@ -137,7 +146,8 @@ function useDialogFocus(onClose: () => void) {
     const first = focusables().find((el) => el.getAttribute('aria-label') !== 'Close') ?? focusables()[0] ?? node;
     first?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.stopPropagation(); onCloseRef.current(); return; }
+      if (!isTop()) return; // a nested dialog owns the keyboard while it is open
+      if (e.key === 'Escape') { e.stopPropagation(); e.stopImmediatePropagation(); onCloseRef.current(); return; }
       if (e.key !== 'Tab' || !node) return;
       const list = focusables();
       if (list.length === 0) { e.preventDefault(); node.focus(); return; }
@@ -149,6 +159,8 @@ function useDialogFocus(onClose: () => void) {
     document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('keydown', onKey);
+      const i = dialogStack.lastIndexOf(token);
+      if (i >= 0) dialogStack.splice(i, 1);
       if (opener && opener.isConnected) opener.focus();
     };
   }, []);
