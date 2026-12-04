@@ -22,7 +22,7 @@ export const DEFAULT_SENSITIVE_KEYS: readonly string[] = [
 
 /** Split `routingNumber`, `routing_number`, `ssnLast4` into lower-case words so camelCase and snake_case keys compare alike. */
 function words(key: string): string[] {
-  return key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[\s_.\-]+/).filter(Boolean).map((w) => w.toLowerCase());
+  return key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[\s_.-]+/).filter(Boolean).map((w) => w.toLowerCase());
 }
 
 /** Exact or suffix-at-word-boundary match of a payload key against a sensitive key name. */
