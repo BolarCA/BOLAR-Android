@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { idParams, privacyIntake, privacyIntakeResponse, privacyVerify, privacyVerifyResponse, privacyRequest, privacyRequestPage, privacyRequestQuery, privacyDecide, privacyNote } from '@bolar/contracts';
-import { errors, toPage, decodeCursor, type RequestContext } from '@bolar/shared';
+import { errors, toPage, decodeCursor, type RequestContext, type Role } from '@bolar/shared';
+import { randomBytes } from 'node:crypto';
 import { defineRoute, mount, toDto } from '../../shared/route.js';
 import { prisma, tenantDb } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
@@ -9,6 +10,19 @@ import { config } from '../../config.js';
 import { SLA_DAYS, discoverSubject, fulfill, identityProvider, reviewExceptions, type DiscoveryResult } from './service.js';
 
 const DAY_MS = 86_400_000;
+
+/**
+ * Roles that run the DSAR workflow. Customer-facing roles (tenant, occupant, vendor, government) may hold the coarse
+ * `privacy_request:write` permission for the intake, but they never operate on another subject's request: the workflow
+ * routes refuse them with the module's usual 404 plus an access.denied audit row (review pass 2, B-8).
+ */
+const PRIVACY_STAFF_ROLES: readonly Role[] = ['platform_admin', 'org_admin', 'subaccount_admin', 'property_manager', 'compliance_officer', 'lawyer'];
+
+async function requirePrivacyStaff(ctx: RequestContext, requestId: string): Promise<void> {
+  if (ctx.roles.some((r) => PRIVACY_STAFF_ROLES.includes(r.role))) return;
+  await audit(ctx, { action: 'access.denied', resourceType: 'privacy_request', resourceId: requestId, outcome: 'deny', metadata: { permission: 'privacy_request:write', reason: 'privacy workflow is staff-only' } });
+  throw errors.notFound();
+}
 
 /** Staff-facing DTO: the subject email is confidential; readers without the sensitive permission see a masked address. */
 function dto(row: Record<string, unknown>, ctx: RequestContext) {
@@ -27,8 +41,10 @@ export const privacyRoutes = [
     request: { body: privacyIntake }, responses: { 201: privacyIntakeResponse },
     handler: async ({ body, ctx }) => {
       const org = await prisma.tenantOrg.findFirst({ where: { slug: body.orgSlug, status: 'active' }, select: { id: true } });
-      if (!org) throw errors.notFound('Unknown organization');
       const dueAt = new Date(Date.now() + (SLA_DAYS[body.kind] ?? 30) * DAY_MS);
+      // Uniform answer for unknown or inactive orgs (B-32): the public endpoint must not reveal which slugs exist.
+      // Nothing is stored and no e-mail is sent; the caller sees the same shape as a real intake without a verification link.
+      if (!org) return { status: 201, body: { id: `pr_${randomBytes(12).toString('hex')}`, status: 'received' as const, kind: body.kind, dueAt: dueAt.toISOString(), verificationUrl: null } };
       const row = await prisma.privacyRequest.create({ data: { tenantOrgId: org.id, kind: body.kind, subjectEmail: body.email, status: 'received', dueAt, createdBy: ctx.actor?.userId ?? null } });
       const orgCtx: RequestContext = { ...ctx, tenantOrgId: org.id };
       await audit(orgCtx, { action: 'privacy_request.received', resourceType: 'privacy_request', resourceId: row.id, after: { kind: row.kind, dueAt } });
@@ -76,6 +92,7 @@ export const privacyRoutes = [
   defineRoute({ method: 'post', path: '/privacy-requests/:id/discover', operationId: 'discoverPrivacyRequest', summary: 'Run discovery across profiles, leases, documents, notifications and audit for the verified subject', tags: ['privacy'], auth: 'mfa', permission: 'privacy_request:write',
     request: { params: idParams }, responses: { 200: privacyRequest },
     handler: async ({ params, ctx }) => {
+      await requirePrivacyStaff(ctx, params.id);
       const db = tenantDb(ctx);
       const row = await db.privacyRequest.findFirst({ where: { id: params.id } });
       if (!row) throw errors.notFound();
@@ -89,6 +106,7 @@ export const privacyRoutes = [
   defineRoute({ method: 'post', path: '/privacy-requests/:id/review-exceptions', operationId: 'reviewPrivacyExceptions', summary: 'Compute exceptions: legal holds, retention duties, audit immutability, third-party processors', tags: ['privacy'], auth: 'mfa', permission: 'privacy_request:write',
     request: { params: idParams }, responses: { 200: privacyRequest },
     handler: async ({ params, ctx }) => {
+      await requirePrivacyStaff(ctx, params.id);
       const db = tenantDb(ctx);
       const row = await db.privacyRequest.findFirst({ where: { id: params.id } });
       if (!row) throw errors.notFound();
@@ -114,10 +132,14 @@ export const privacyRoutes = [
     } }),
   defineRoute({ method: 'post', path: '/privacy-requests/:id/fulfill', operationId: 'fulfillPrivacyRequest', summary: 'Execute an approved request: anonymize/soft-delete (deletion) or build an access manifest; renders the confirmation draft', tags: ['privacy'], auth: 'mfa', permission: 'privacy_request:write',
     request: { params: idParams, body: privacyNote }, responses: { 200: privacyRequest },
-    handler: async ({ params, ctx }) => ({ status: 200, body: dto(await fulfill(ctx, params.id), ctx) }) }),
+    handler: async ({ params, ctx }) => {
+      await requirePrivacyStaff(ctx, params.id);
+      return { status: 200, body: dto(await fulfill(ctx, params.id), ctx) };
+    } }),
   defineRoute({ method: 'post', path: '/privacy-requests/:id/close', operationId: 'closePrivacyRequest', summary: 'Close a fulfilled or denied request', tags: ['privacy'], auth: 'mfa', permission: 'privacy_request:write',
     request: { params: idParams, body: privacyNote }, responses: { 200: privacyRequest },
     handler: async ({ params, body, ctx }) => {
+      await requirePrivacyStaff(ctx, params.id);
       const db = tenantDb(ctx);
       const row = await db.privacyRequest.findFirst({ where: { id: params.id } });
       if (!row) throw errors.notFound();

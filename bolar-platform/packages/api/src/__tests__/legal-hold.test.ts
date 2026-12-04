@@ -104,10 +104,43 @@ describe('legal holds (Day 49): scope, parent resolution, counsel release, isola
     expect((await b.get(`/legal-holds/check?resourceType=lease&resourceId=${leaseA.id}`)).body.held).toBe(false);
   });
 
-  it('denied path: a tenant cannot create holds and a manager cannot release', async () => {
+  it('holds inherit through lease parties and users: a tenant-profile or user hold covers the lease file, but not a co-tenant\'s other leases (B-7)', async () => {
+    const l = await asUser(lawyerA);
+    const subjectUser = await createUser(fx.a, 'tenant', 'held.subject@alpha.test');
+    const profile = await prisma.tenantProfile.create({ data: { tenantOrgId: fx.a.id, userId: subjectUser.id, displayName: 'Held Subject', status: 'active' } });
+    const coTenant = await prisma.tenantProfile.create({ data: { tenantOrgId: fx.a.id, displayName: 'Co Tenant', status: 'active' } });
+    const { lease: sharedLease, doc: sharedDoc } = await leaseWithDoc(fx.a.id, fx.propA.id, fx.managers.a.id, '103');
+    const { lease: coTenantOnlyLease, doc: coTenantOnlyDoc } = await leaseWithDoc(fx.a.id, fx.propA.id, fx.managers.a.id, '104');
+    await prisma.leaseParty.createMany({ data: [
+      { tenantOrgId: fx.a.id, leaseId: sharedLease.id, tenantProfileId: profile.id, role: 'primary' },
+      { tenantOrgId: fx.a.id, leaseId: sharedLease.id, tenantProfileId: coTenant.id, role: 'co_tenant' },
+      { tenantOrgId: fx.a.id, leaseId: coTenantOnlyLease.id, tenantProfileId: coTenant.id, role: 'primary' },
+    ] });
+    // Hold scoped by tenant profile: the shared lease and its document are held; the co-tenant's own lease is not.
+    const profileHold = await l.post('/legal-holds').send({ name: 'Dispute with Held Subject', reason: 'Preserve everything about the subject for the dispute.', scopeJson: { tenantProfileIds: [profile.id] }, note: 'Scope confirmed by counsel.' });
+    expect(profileHold.status).toBe(201);
+    expect((await isHeld(fx.a.id, 'lease', sharedLease.id))).toEqual({ held: true, holdIds: [profileHold.body.id] });
+    expect((await isHeld(fx.a.id, 'document', sharedDoc.id)).held).toBe(true);
+    expect((await isHeld(fx.a.id, 'user', subjectUser.id)).held).toBe(true);
+    expect((await isHeld(fx.a.id, 'lease', coTenantOnlyLease.id)).held).toBe(false);
+    expect((await isHeld(fx.a.id, 'document', coTenantOnlyDoc.id)).held).toBe(false);
+    expect((await isHeld(fx.a.id, 'tenant_profile', coTenant.id)).held).toBe(false);
+    await (await asUser(lawyerA2)).post(`/legal-holds/${profileHold.body.id}/release`).send({ note: 'Dispute settled.' });
+    expect((await isHeld(fx.a.id, 'document', sharedDoc.id)).held).toBe(false);
+    // Hold scoped by portal user: reaches the profile, its leases and their documents.
+    const userHold = await l.post('/legal-holds').send({ name: 'Subpoena for user', reason: 'Preserve the portal user and their tenancy records.', scopeJson: { userIds: [subjectUser.id] }, note: 'Subpoena received.' });
+    expect(userHold.status).toBe(201);
+    expect((await isHeld(fx.a.id, 'tenant_profile', profile.id)).held).toBe(true);
+    expect((await isHeld(fx.a.id, 'lease', sharedLease.id)).held).toBe(true);
+    expect((await isHeld(fx.a.id, 'document', sharedDoc.id)).held).toBe(true);
+    expect((await isHeld(fx.a.id, 'lease', coTenantOnlyLease.id)).held).toBe(false);
+  });
+
+  it('denied path: a tenant cannot create holds, probe the check endpoint, and a manager cannot release', async () => {
     const tenant = await asUser(await createUser(fx.a, 'tenant'));
     expect((await tenant.post('/legal-holds').send({ name: 'Nope hold', reason: 'Tenants cannot do this ever.', scopeJson: { leaseIds: [leaseA.id] }, note: 'note note' })).status).toBe(403);
     expect((await tenant.get('/legal-holds')).status).toBe(403);
+    expect((await tenant.get(`/legal-holds/check?resourceType=lease&resourceId=${leaseA.id}`)).status).toBe(403); // B-17
     const manager = await asUser(fx.managers.a);
     expect((await manager.get('/legal-holds')).status).toBe(200);
     expect((await manager.post(`/legal-holds/${holdId}/release`).send({ note: 'manager release' })).status).toBe(403);

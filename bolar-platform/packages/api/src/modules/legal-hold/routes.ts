@@ -25,7 +25,8 @@ async function validateScope(tenantOrgId: string, scope: LegalHoldScopeDto): Pro
 }
 
 export const legalHoldRoutes = [
-  defineRoute({ method: 'get', path: '/legal-holds/check', operationId: 'checkLegalHold', summary: 'Is a resource (or a parent it belongs to) under an active legal hold?', tags: ['legal-hold'], auth: 'session',
+  // Hold existence is itself sensitive (B-17): only actors who may read holds can probe a resource.
+  defineRoute({ method: 'get', path: '/legal-holds/check', operationId: 'checkLegalHold', summary: 'Is a resource (or a parent it belongs to) under an active legal hold? (legal_hold:read)', tags: ['legal-hold'], auth: 'session', permission: 'legal_hold:read',
     request: { query: legalHoldCheckQuery }, responses: { 200: legalHoldCheck },
     handler: async ({ query, ctx }) => ({ body: await isHeld(ctx.tenantOrgId!, query.resourceType, query.resourceId) }) }),
 

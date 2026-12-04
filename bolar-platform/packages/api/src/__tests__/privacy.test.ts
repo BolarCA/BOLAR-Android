@@ -38,8 +38,11 @@ describe('privacy requests (Day 48): intake, identity, discovery, exceptions, de
   });
 
   it('public intake creates the request with the SLA due date and starts identity verification', async () => {
+    // Unknown org slugs get the same 201 shape without a verification link and nothing is stored (B-32: no slug enumeration).
     const unknown = await request(testApp()).post('/privacy-requests/intake').send({ orgSlug: 'nope-pm', kind: 'deletion', email: SUBJECT });
-    expect(unknown.status).toBe(404);
+    expect(unknown.status).toBe(201);
+    expect(unknown.body).toMatchObject({ status: 'received', kind: 'deletion', verificationUrl: null });
+    expect(await prisma.privacyRequest.count()).toBe(0);
     const res = await request(testApp()).post('/privacy-requests/intake').send({ orgSlug: fx.a.slug, kind: 'deletion', email: SUBJECT.toUpperCase() });
     expect(res.status).toBe(201);
     expect(res.body.status).toBe('identity_verification');
@@ -151,9 +154,45 @@ describe('privacy requests (Day 48): intake, identity, discovery, exceptions, de
     expect(await prisma.emergencyContact.count({ where: { tenantProfileId: profileId } })).toBe(0);
     expect((await prisma.document.findUnique({ where: { id: freeDocId } }))!.deletedAt).not.toBeNull();
     expect((await prisma.document.findUnique({ where: { id: heldDocId } }))!.deletedAt).toBeNull();
+    // The linked portal login is deactivated and pseudonymized, its sessions and roles revoked (B-16).
+    const subjectUser = await prisma.userProfile.findFirstOrThrow({ where: { id: res.body.manifestJson.actions.anonymizedUsers[0] } });
+    expect(subjectUser).toMatchObject({ status: 'deactivated', name: 'Deleted subject', passwordHash: null, mfaEnabled: false });
+    expect(subjectUser.email).toMatch(/^deleted\+.*@anonymized\.invalid$/);
+    expect(await prisma.userProfile.count({ where: { tenantOrgId: fx.a.id, email: SUBJECT } })).toBe(0);
+    expect(await prisma.session.count({ where: { userId: subjectUser.id, revokedAt: null } })).toBe(0);
+    expect(await prisma.roleAssignment.count({ where: { userId: subjectUser.id, revokedAt: null } })).toBe(0);
+    expect(profile!.userId).toBeNull();
     expect(await prisma.auditLog.count({ where: { tenantOrgId: fx.a.id, resourceId: requestId } })).toBeGreaterThan(3);
     const close = await m.post(`/privacy-requests/${requestId}/close`).send({ note: 'Confirmation sent to subject.' });
     expect(close.body.status).toBe('closed');
+  });
+
+  it('a fully approved deletion cannot run while legal-hold exceptions exist; staff workflow routes are hidden from customer-facing roles (B-7, B-8)', async () => {
+    const heldSubject = 'held.subject@alpha.test';
+    const heldUser = await createUser(fx.a, 'tenant', heldSubject);
+    const heldProfile = await prisma.tenantProfile.create({ data: { tenantOrgId: fx.a.id, userId: heldUser.id, displayName: 'Held Subject', email: heldSubject, status: 'active' } });
+    await prisma.legalHold.create({ data: { tenantOrgId: fx.a.id, name: 'Subject hold', reason: 'Litigation pending with the subject.', scopeJson: { userIds: [heldUser.id] }, status: 'active', approvedBy: lawyer.id, createdBy: lawyer.id } });
+    const intake = await request(testApp()).post('/privacy-requests/intake').send({ orgSlug: fx.a.slug, kind: 'deletion', email: heldSubject });
+    const row = await prisma.privacyRequest.findUnique({ where: { id: intake.body.id } });
+    await request(testApp()).post(`/privacy-requests/${intake.body.id}/verify`).send({ externalId: (row!.discoveryJson as { identity: { externalId: string } }).identity.externalId });
+    const m = await asUser(fx.managers.a);
+    // A tenant (customer-facing role) who learns the id cannot drive the workflow: 404 + access.denied, even with privacy_request:write.
+    const tenant = await asUser(await createUser(fx.a, 'tenant'));
+    for (const action of ['discover', 'review-exceptions', 'fulfill', 'close']) expect((await tenant.post(`/privacy-requests/${intake.body.id}/${action}`).send({})).status).toBe(404);
+    expect(await prisma.auditLog.count({ where: { tenantOrgId: fx.a.id, action: 'access.denied', resourceType: 'privacy_request', resourceId: intake.body.id } })).toBe(4);
+    expect((await prisma.privacyRequest.findUnique({ where: { id: intake.body.id } }))!.status).toBe('identity_verification');
+    await m.post(`/privacy-requests/${intake.body.id}/discover`);
+    const ex = await m.post(`/privacy-requests/${intake.body.id}/review-exceptions`);
+    const holdEx = ex.body.exceptionsJson.filter((e: { type: string }) => e.type === 'legal_hold');
+    // the user hold now reaches the profile too
+    expect(holdEx.map((e: { resourceType: string }) => e.resourceType).sort()).toEqual(['tenant_profile', 'user']);
+    await (await asUser(lawyer)).post(`/privacy-requests/${intake.body.id}/decide`).send({ decision: 'approved', note: 'Approved in full by mistake.' });
+    const blocked = await m.post(`/privacy-requests/${intake.body.id}/fulfill`).send({});
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.code).toBe('legal_hold');
+    expect((await prisma.tenantProfile.findUnique({ where: { id: heldProfile.id } }))!.displayName).toBe('Held Subject');
+    expect((await prisma.userProfile.findUnique({ where: { id: heldUser.id } }))!.status).toBe('active');
+    expect(await prisma.auditLog.count({ where: { action: 'privacy_request.fulfill_blocked', resourceId: intake.body.id } })).toBe(1);
   });
 
   it('access requests build a data manifest instead of deleting', async () => {
