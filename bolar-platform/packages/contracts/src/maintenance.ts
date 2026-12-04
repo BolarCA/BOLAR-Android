@@ -36,7 +36,10 @@ export const createWorkOrder = z
     /** Staff only: explicit property/unit. Tenants are resolved from their occupancy relationship. */
     propertyId: idSchema.optional(),
     unitId: idSchema.optional(),
-    /** Media already uploaded through POST /media with ownerType work_order are linked by event. */
+    /**
+     * Media the requester already uploaded through POST /media (against their unit or property; a work order cannot own
+     * media before it exists). Each id must be one of the caller's own uploads; they are linked by a `media_added` event.
+     */
     mediaIds: z.array(idSchema).max(20).optional(),
     estimateCents: centsSchema.optional(),
   })

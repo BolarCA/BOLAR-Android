@@ -3,15 +3,29 @@ import type { Prisma, WorkOrder, WorkOrderEvent } from '@bolar/db';
 import { SLA_HOURS_BY_PRIORITY, WORK_ORDER_OPEN_STATUSES, type WorkOrderPriority, type WorkOrderDto, type WorkOrderEventDto, type WorkOrderStatus } from '@bolar/contracts';
 import { prisma } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
-import { hasRelationship, hasScopedPermission, requireAccess, type ResourceRef } from '../../shared/access.js';
+import { hasRelationship, type ResourceRef } from '../../shared/access.js';
 import { toDto } from '../../shared/route.js';
 import { vendorTrades } from '../vendor/assignment.js';
+import { decidePropertyAccess, requirePropertyAccess, type PropertyRef } from '../property/access.js';
 import type { WorkOrderActorKind } from './state-machine.js';
 
 /** Roles whose work_order permissions are scoped by RBAC/ReBAC on the property (not by being the requester or assignee). */
 const STAFF_ROLES: readonly Role[] = ['platform_admin', 'org_admin', 'subaccount_admin', 'property_manager', 'landlord', 'support_agent'];
 
 export const isStaff = (ctx: RequestContext) => ctx.roles.some((r) => STAFF_ROLES.includes(r.role));
+
+/**
+ * Staff roles that may grant visibility by scope. An org-scoped `landlord` is a member of the org, not an owner of every
+ * property (same rule as property/access.ts), so it only ever sees work orders through `owner_of` edges or a
+ * property/subaccount-scoped assignment (review pass 2, finding A-5).
+ */
+const staffScopeRoles = (ctx: RequestContext) => ctx.roles.filter((r) => STAFF_ROLES.includes(r.role) && !(r.role === 'landlord' && (r.scopeType === 'org' || r.scopeType === 'platform')));
+
+/** Property ref (portfolio/subaccount) for the property-module access decision; unknown property -> bare ref (denied unless org-wide). */
+async function propertyRefFor(tenantOrgId: string, propertyId: string): Promise<PropertyRef> {
+  const p = await prisma.property.findFirst({ where: { id: propertyId, tenantOrgId }, select: { id: true, portfolioId: true, subaccountId: true } });
+  return p ?? { id: propertyId, portfolioId: null, subaccountId: null };
+}
 export const hasRole = (ctx: RequestContext, role: Role) => ctx.roles.some((r) => r.role === role);
 export const workOrderRef = (wo: { id: string; propertyId: string }): ResourceRef => ({ type: 'work_order', id: wo.id, propertyId: wo.propertyId });
 export const workOrderNumber = (id: string) => `WO-${id.slice(-6).toUpperCase()}`;
@@ -53,12 +67,33 @@ async function assignedWorkOrderIds(ctx: RequestContext): Promise<string[]> {
   return rows.map((r) => r.objectId);
 }
 
-/** Properties a staff actor covers, or null for org-wide visibility. */
+/** Properties a staff actor covers, or null for org-wide visibility: scoped assignments plus manages/owner_of edges (property, portfolio, subaccount). */
 async function staffPropertyIds(ctx: RequestContext): Promise<string[] | null> {
-  if (ctx.roles.some((r) => STAFF_ROLES.includes(r.role) && (r.scopeType === 'org' || r.scopeType === 'platform'))) return null;
-  const ids = new Set(ctx.roles.filter((r) => STAFF_ROLES.includes(r.role) && r.scopeType === 'property' && r.scopeId).map((r) => r.scopeId!));
-  const edges = await prisma.relationshipEdge.findMany({ where: { tenantOrgId: ctx.tenantOrgId!, subjectType: 'user', subjectId: ctx.actor!.userId, relation: { in: ['manages', 'owner_of'] }, objectType: 'property', ...activeEdge(new Date()) }, select: { objectId: true } });
-  for (const e of edges) ids.add(e.objectId);
+  const roles = staffScopeRoles(ctx);
+  if (roles.some((r) => r.scopeType === 'org' || r.scopeType === 'platform')) return null;
+  const tenantOrgId = ctx.tenantOrgId!;
+  const ids = new Set(roles.filter((r) => r.scopeType === 'property' && r.scopeId).map((r) => r.scopeId!));
+  const subaccountIds = new Set(roles.filter((r) => r.scopeType === 'subaccount' && r.scopeId).map((r) => r.scopeId!));
+  const portfolioIds: string[] = [];
+  const edges = await prisma.relationshipEdge.findMany({
+    where: {
+      tenantOrgId, subjectType: 'user', subjectId: ctx.actor!.userId, ...activeEdge(new Date()),
+      OR: [{ objectType: 'property', relation: { in: ['manages', 'owner_of'] } }, { objectType: 'portfolio', relation: 'owner_of' }, { objectType: 'subaccount', relation: { in: ['manages', 'member_of'] } }],
+    },
+    select: { objectType: true, objectId: true },
+  });
+  for (const e of edges) {
+    if (e.objectType === 'property') ids.add(e.objectId);
+    else if (e.objectType === 'portfolio') portfolioIds.push(e.objectId);
+    else subaccountIds.add(e.objectId);
+  }
+  if (portfolioIds.length || subaccountIds.size) {
+    const or: Prisma.PropertyWhereInput[] = [];
+    if (portfolioIds.length) or.push({ portfolioId: { in: portfolioIds } });
+    if (subaccountIds.size) or.push({ subaccountId: { in: [...subaccountIds] } });
+    const props = await prisma.property.findMany({ where: { tenantOrgId, OR: or }, select: { id: true } });
+    for (const p of props) ids.add(p.id);
+  }
   return [...ids];
 }
 
@@ -99,7 +134,8 @@ export async function isAssignedVendor(ctx: RequestContext, wo: WorkOrder): Prom
  */
 export async function requireWorkOrderView(ctx: RequestContext, wo: WorkOrder): Promise<void> {
   if (!ctx.actor) throw errors.unauthenticated();
-  if (isStaff(ctx)) { await requireAccess(ctx, 'work_order:read', workOrderRef(wo), ['manages', 'owner_of']); return; }
+  // Staff go through the property-module decision so an org-scoped landlord is relationship-gated like everywhere else (A-5).
+  if (isStaff(ctx)) { await requirePropertyAccess(ctx, 'work_order:read', await propertyRefFor(ctx.tenantOrgId!, wo.propertyId), { type: 'work_order', id: wo.id }); return; }
   if (wo.requesterId === ctx.actor.userId) return;
   if (await isAssignedVendor(ctx, wo)) return;
   if (wo.unitId && (await myUnitIds(ctx)).includes(wo.unitId)) return;
@@ -110,15 +146,14 @@ export async function requireWorkOrderView(ctx: RequestContext, wo: WorkOrder): 
 export async function requireWorkOrderManage(ctx: RequestContext, wo: WorkOrder, permission: Permission = 'work_order:write'): Promise<void> {
   if (!ctx.actor) throw errors.unauthenticated();
   if (!isStaff(ctx)) await denyWorkOrder(ctx, wo, permission, 'not staff');
-  await requireAccess(ctx, permission, workOrderRef(wo), ['manages']);
+  await requirePropertyAccess(ctx, permission, await propertyRefFor(ctx.tenantOrgId!, wo.propertyId), { type: 'work_order', id: wo.id });
 }
 
 /** Who the actor is for the state machine. A user can be several (e.g. a manager who filed the request). */
 export async function actorKindsFor(ctx: RequestContext, wo: WorkOrder): Promise<WorkOrderActorKind[]> {
   const kinds: WorkOrderActorKind[] = [];
   if (isStaff(ctx) && ctx.permissions.has('work_order:write')) {
-    const ref = workOrderRef(wo);
-    if (hasScopedPermission(ctx, 'work_order:write', ref) || (await hasRelationship(ctx, ['manages'], ref))) kinds.push('manager');
+    if ((await decidePropertyAccess(ctx, 'work_order:write', await propertyRefFor(ctx.tenantOrgId!, wo.propertyId))).allowed) kinds.push('manager');
   }
   if (ctx.permissions.has('work_order:vendor_update') && (await isAssignedVendor(ctx, wo))) kinds.push('vendor');
   if (wo.requesterId === ctx.actor!.userId) kinds.push('tenant');

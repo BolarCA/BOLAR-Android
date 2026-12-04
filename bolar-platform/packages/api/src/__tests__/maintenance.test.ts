@@ -286,4 +286,45 @@ describe('maintenance: requests, work order state machine, SLA, access (Days 31-
     expect((await scoped.get(`/work-orders/${onOther.body.id}`)).status).toBe(200);
     expect((await scoped.post(`/work-orders/${onOther.body.id}/transition`).send({ to: 'triaged' })).status).toBe(200);
   });
+
+  it('an org-scoped landlord is relationship-gated (A-5): nothing without edges, owned-property orders with owner_of, never a manager', async () => {
+    const landlordUser = await createUser(s.fx.a, 'landlord');
+    const landlord = await asUser(landlordUser);
+    const any = (await manager.get('/work-orders?limit=1')).body.items[0];
+    expect((await landlord.get('/work-orders?limit=100')).body.items).toEqual([]);
+    expect((await landlord.get(`/work-orders/${any.id}`)).status).toBe(404);
+    expect(await prisma.auditLog.findFirst({ where: { action: 'access.denied', resourceType: 'work_order', resourceId: any.id, actorId: landlordUser.id } })).not.toBeNull();
+    await relate(s.fx.a, landlordUser.id, 'owner_of', 'property', s.fx.propA.id);
+    const owned = await landlord.get('/work-orders?limit=100&includeCanceled=true');
+    expect(owned.body.items.length).toBeGreaterThan(0);
+    expect(owned.body.items.every((w: { propertyId: string }) => w.propertyId === s.fx.propA.id)).toBe(true);
+    const onA = owned.body.items[0];
+    expect((await landlord.get(`/work-orders/${onA.id}`)).status).toBe(200);
+    expect((await landlord.post(`/work-orders/${onA.id}/transition`).send({ to: 'triaged' })).status).toBe(403);
+    const elm = await prisma.property.findFirstOrThrow({ where: { tenantOrgId: s.fx.a.id, name: 'Elm Row' } });
+    const onElm = await prisma.workOrder.findFirstOrThrow({ where: { propertyId: elm.id } });
+    expect((await landlord.get(`/work-orders/${onElm.id}`)).status).toBe(404);
+  });
+
+  it('transitions are conditional on the current status (A-22): racing reopens bump reopenedCount once', async () => {
+    const wo = await prisma.workOrder.create({ data: { tenantOrgId: s.fx.a.id, propertyId: s.fx.propA.id, unitId: s.unitA.id, requesterId: s.tenantA.id, title: 'Race me', description: 'Completed yesterday, still broken.', category: 'appliance', status: 'complete', completedAt: new Date(Date.now() - HOUR) } });
+    const results = await Promise.all([1, 2, 3].map(() => tenant.post(`/work-orders/${wo.id}/transition`).send({ to: 'reopened', note: 'still broken' })));
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409, 409]);
+    expect(await prisma.workOrder.findUniqueOrThrow({ where: { id: wo.id } })).toMatchObject({ status: 'reopened', reopenedCount: 1 });
+    expect(await prisma.workOrderEvent.count({ where: { workOrderId: wo.id, eventType: 'status_changed' } })).toBe(1);
+    expect((await manager.get(`/work-orders/${wo.id}/events?cursor=e30`)).status).toBe(400);
+  });
+
+  it('tenant intake refuses a unit that is not theirs and media that is not their own upload (A-23)', async () => {
+    const otherUnit = await createUnit(s.fx.a, s.fx.propA.id, '102');
+    const wrongUnit = await tenant.post('/work-orders').send(request({ title: 'Not my unit', unitId: otherUnit.id }));
+    expect(wrongUnit.status).toBe(400); expect(wrongUnit.body.fieldErrors[0].path).toBe('body.unitId');
+    const media = (uploadedBy: string) => prisma.mediaAsset.create({ data: { tenantOrgId: s.fx.a.id, ownerType: 'unit', ownerId: s.unitA.id, storageKey: `org/${s.fx.a.id}/media/unit/${s.unitA.id}/${Math.random().toString(36).slice(2)}.png`, fileName: 'x.png', mimeType: 'image/png', sizeBytes: 1, status: 'uploaded', uploadedBy } });
+    const foreign = await media(s.otherTenantA.id);
+    expect((await tenant.post('/work-orders').send(request({ title: 'Someone else photo', mediaIds: [foreign.id] }))).status).toBe(400);
+    const mine = await media(s.tenantA.id);
+    const ok = await tenant.post('/work-orders').send(request({ title: 'With my photo', unitId: s.unitA.id, mediaIds: [mine.id] }));
+    expect(ok.status).toBe(201);
+    expect((await prisma.workOrderEvent.findMany({ where: { workOrderId: ok.body.id } })).map((e) => e.eventType)).toContain('media_added');
+  });
 });
