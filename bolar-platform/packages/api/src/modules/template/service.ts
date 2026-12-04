@@ -55,11 +55,11 @@ export async function findApprovedVersion(tenantOrgId: string, key: string): Pro
 
 export interface RenderedTemplate extends Rendered { template: Template; version: TemplateVersion }
 
-/** Render the approved version of `key` for the org; missing template or variables -> validation error. */
-export async function renderTemplateKey(tenantOrgId: string, key: string, vars: TemplateVariables): Promise<RenderedTemplate> {
+/** Render the approved version of `key` for the org; missing template or variables -> validation error. `channel` overrides the template's channel for escaping (delivery channel). */
+export async function renderTemplateKey(tenantOrgId: string, key: string, vars: TemplateVariables, channel?: string): Promise<RenderedTemplate> {
   const found = await findApprovedVersion(tenantOrgId, key);
   if (!found) throw errors.validation([{ path: 'templateKey', message: 'No approved template for this key' }], `No approved template for key ${key}`);
-  const out = renderVersion(found.version, vars, found.template.channel);
+  const out = renderVersion(found.version, vars, channel ?? found.template.channel);
   return { ...out, template: found.template, version: found.version };
 }
 

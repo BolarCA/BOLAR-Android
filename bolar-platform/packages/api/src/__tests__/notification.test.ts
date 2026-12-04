@@ -150,4 +150,27 @@ describe('notifications (Day 28): service, delivery jobs, retry, redaction, acce
     const other = await notify(systemContext(fx.b.id, 'req_b'), { recipientAddress: 'x@beta.test', channel: 'email', templateKey: 'invite.staff', variables: { orgName: 'Beta', acceptUrl: 'u' }, idempotencyKey: key }).catch((e) => e);
     expect(other).toMatchObject({ code: 'idempotency_conflict' });
   });
+
+  it('retry is only for failed deliveries (A-14); in-app bodies are plain text while email bodies are HTML-escaped (A-26); secret variables are never stored (A-24)', async () => {
+    const m = await asUser(fx.managers.a);
+    const queued = await m.post('/notifications').send({ recipientUserId: tenant.id, channel: 'email', templateKey: 'workorder.created', variables: { name: 'Theo', workOrderId: 'WO-4', title: 'Window' } });
+    expect(queued.body.status).toBe('queued');
+    expect((await m.post(`/notifications/${queued.body.id}/retry`)).status).toBe(409);
+    expect((await m.get('/notifications?cursor=e30')).status).toBe(400);
+    drainMemoryQueue('notifications');
+    const inApp = await m.post('/notifications').send({ recipientUserId: tenant.id, channel: 'in_app', templateKey: 'workorder.created', variables: { name: "O'Brien", workOrderId: 'WO-5', title: "Rent for O'Brien's unit <3" } });
+    expect(inApp.body.body).toBe(`Hi O'Brien, your request "Rent for O'Brien's unit <3" was received.`);
+    const t = await asUser(tenant);
+    const mine = (await t.get('/notifications?limit=100')).body.items.find((n: { id: string }) => n.id === inApp.body.id);
+    expect(mine.body).toBe(`Hi O'Brien, your request "Rent for O'Brien's unit <3" was received.`);
+    const email = await m.post('/notifications').send({ recipientUserId: tenant.id, channel: 'email', templateKey: 'workorder.created', variables: { name: "O'Brien", workOrderId: 'WO-6', title: '<b>bold</b>' } });
+    const job = drainMemoryQueue('notifications').find((j) => (j.data as { notificationId: string }).notificationId === email.body.id)!.data as NotificationJobData;
+    expect(job.body).toContain('O&#39;Brien');
+    expect(job.body).toContain('&lt;b&gt;bold&lt;/b&gt;');
+
+    const ctx = systemContext(fx.a.id, 'req_secret_1');
+    const n = await notify(ctx, { recipientAddress: 'secret@alpha.test', channel: 'email', templateKey: 'invite.staff', variables: { orgName: 'Alpha' }, secretVariables: { acceptUrl: 'https://x/accept?token=SECRET' } });
+    expect((drainMemoryQueue('notifications')[0]!.data as NotificationJobData).body).toBe('Accept: https://x/accept?token=SECRET');
+    expect(JSON.stringify((await prisma.notification.findUniqueOrThrow({ where: { id: n.id } })).variables)).not.toContain('SECRET');
+  });
 });

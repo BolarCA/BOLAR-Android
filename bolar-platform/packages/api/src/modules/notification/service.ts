@@ -7,7 +7,7 @@ import { enqueue } from '../../shared/queue.js';
 import { toDto } from '../../shared/route.js';
 import { logger } from '../../logger.js';
 import { renderTemplateKey } from '../template/service.js';
-import type { TemplateVariables } from '../template/render.js';
+import type { Rendered, TemplateVariables } from '../template/render.js';
 
 export type NotificationChannel = 'email' | 'sms' | 'in_app';
 
@@ -21,6 +21,22 @@ export interface NotifyInput {
   variables?: TemplateVariables;
   /** Dedupe key; a repeated call returns the existing notification instead of sending twice. */
   idempotencyKey?: string;
+  /**
+   * Pre-rendered content delivered verbatim instead of rendering `templateKey` again (an approved notice body, review
+   * pass 2, finding A-4). Stored under `variables.__rendered` so retries and in-app display reuse the same text.
+   */
+  content?: Rendered;
+  /** Variables needed to render but never persisted or returned (invite tokens, review pass 2, finding A-24). */
+  secretVariables?: TemplateVariables;
+}
+
+const RENDERED_KEY = '__rendered';
+
+/** Content stashed on the row by `notify({ content })`, if any. */
+function storedContent(n: Pick<Notification, 'variables'>): Rendered | null {
+  const v = (n.variables ?? {}) as Record<string, unknown>;
+  const r = v[RENDERED_KEY] as { subject?: unknown; body?: unknown } | undefined;
+  return r && typeof r.body === 'string' ? { subject: typeof r.subject === 'string' ? r.subject : null, body: r.body } : null;
 }
 
 /** Job shape consumed by packages/workers/src/handlers/notifications.ts. */
@@ -39,7 +55,8 @@ export function safeLogFields(n: Pick<Notification, 'id' | 'channel' | 'template
 /** Public DTO: drops the address; variables are kept for in-app rendering by the recipient. */
 export function notificationDto(n: Notification, rendered?: { subject: string | null; body: string }) {
   const { recipientAddress: _addr, ...rest } = n;
-  return { ...toDto(rest), variables: (n.variables ?? {}) as Record<string, unknown>, ...(rendered ? { subject: rendered.subject, body: rendered.body } : {}) };
+  const { [RENDERED_KEY]: _stashed, ...variables } = (n.variables ?? {}) as Record<string, unknown>;
+  return { ...toDto(rest), variables, ...(rendered ? { subject: rendered.subject, body: rendered.body } : {}) };
 }
 
 export function externalRecipientId(address: string): string {
@@ -82,7 +99,12 @@ export async function notify(ctx: RequestContext, input: NotifyInput): Promise<N
   }
   if (!input.recipientUserId && !input.recipientAddress) throw errors.validation([{ path: 'recipientUserId', message: 'A recipient is required' }]);
   const vars = input.variables ?? {};
-  const rendered = await renderTemplateKey(tenantOrgId, input.templateKey, vars);
+  // Rendering escapes for the *delivery* channel, not the template's channel: an email template delivered in-app is
+  // shown as text by the inbox, so entities must not be escaped there (review pass 2, finding A-26).
+  const rendered: Rendered & { version: number | null } = input.content
+    ? { ...input.content, version: null }
+    : await renderTemplateKey(tenantOrgId, input.templateKey, { ...vars, ...(input.secretVariables ?? {}) }, input.channel).then((r) => ({ subject: r.subject, body: r.body, version: r.version.version }));
+  const storedVars = input.content ? { ...vars, [RENDERED_KEY]: { subject: input.content.subject, body: input.content.body } } : vars;
   let address: string | null;
   let reason: string | undefined;
   let recipientId: string;
@@ -96,21 +118,22 @@ export async function notify(ctx: RequestContext, input: NotifyInput): Promise<N
   const status = input.channel === 'in_app' ? 'delivered' : address ? 'queued' : 'suppressed';
   const n = await prisma.notification.create({
     data: {
-      tenantOrgId, channel: input.channel, recipientId, recipientAddress: address, templateKey: input.templateKey, variables: vars as object, status,
+      tenantOrgId, channel: input.channel, recipientId, recipientAddress: address, templateKey: input.templateKey, variables: storedVars as object, status,
       attempts: 0, lastError: status === 'suppressed' ? (reason ?? 'no_address') : null, idempotencyKey: input.idempotencyKey ?? null, sentAt: status === 'delivered' ? new Date() : null,
     },
   });
-  await audit(ctx, { action: 'notification.create', resourceType: 'notification', resourceId: n.id, outcome: status === 'suppressed' ? 'error' : 'allow', metadata: { channel: n.channel, templateKey: n.templateKey, templateVersion: rendered.version.version, status, recipientId, reason } });
+  await audit(ctx, { action: 'notification.create', resourceType: 'notification', resourceId: n.id, outcome: status === 'suppressed' ? 'error' : 'allow', metadata: { channel: n.channel, templateKey: n.templateKey, templateVersion: rendered.version, status, recipientId, reason } });
   if (status === 'queued') await enqueueDelivery(ctx, n, rendered);
   logger.info({ ...safeLogFields(n), requestId: ctx.requestId }, 'notification created');
   return n;
 }
 
-/** Re-render and re-enqueue a failed/queued notification; attempts++ (Day 28 retry). */
+/** Re-render and re-enqueue a *failed* notification; attempts++ (Day 28 retry). A queued one is still owned by the worker (A-14). */
 export async function retry(ctx: RequestContext, n: Notification): Promise<Notification> {
   if (n.status === 'delivered' || n.status === 'sent') throw errors.conflict(`Notification is already ${n.status}`);
+  if (n.status !== 'failed') throw errors.conflict(`Only failed notifications can be retried (status is ${n.status})`);
   if (n.channel === 'in_app' || !n.recipientAddress) throw errors.conflict('Nothing to deliver for this notification');
-  const rendered = await renderTemplateKey(n.tenantOrgId, n.templateKey, (n.variables ?? {}) as TemplateVariables);
+  const rendered = storedContent(n) ?? (await renderTemplateKey(n.tenantOrgId, n.templateKey, (n.variables ?? {}) as TemplateVariables, n.channel));
   const updated = await prisma.notification.update({ where: { id: n.id }, data: { attempts: { increment: 1 }, status: 'queued', lastError: null } });
   await enqueueDelivery(ctx, updated, rendered);
   await audit(ctx, { action: 'notification.retry', resourceType: 'notification', resourceId: n.id, before: { status: n.status, attempts: n.attempts }, after: { status: 'queued', attempts: updated.attempts } });
@@ -120,8 +143,10 @@ export async function retry(ctx: RequestContext, n: Notification): Promise<Notif
 
 /** Render for display (in-app body); tolerant of a template that lost approval since creation. */
 export async function renderForDisplay(n: Notification): Promise<{ subject: string | null; body: string } | undefined> {
+  const stored = storedContent(n);
+  if (stored) return stored;
   try {
-    const r = await renderTemplateKey(n.tenantOrgId, n.templateKey, (n.variables ?? {}) as TemplateVariables);
+    const r = await renderTemplateKey(n.tenantOrgId, n.templateKey, (n.variables ?? {}) as TemplateVariables, n.channel);
     return { subject: r.subject, body: r.body };
   } catch {
     return undefined;

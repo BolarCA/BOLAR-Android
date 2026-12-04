@@ -38,15 +38,20 @@ function interpolate(text: string, vars: TemplateVariables, escape: boolean): st
 
 export interface Rendered { subject: string | null; body: string }
 
+/** Channels whose output is rendered as plain text by the consumer (SMS gateway, the web inbox); nothing else is. */
+const PLAIN_TEXT_CHANNELS = new Set(['sms', 'in_app']);
+
 /**
- * Render a version. Throws a validation error listing every missing variable. SMS bodies are plain
- * text and are not HTML-escaped; every other channel is escaped to neutralize injected markup.
+ * Render a version. Throws a validation error listing every missing variable. SMS and in-app bodies are plain text
+ * and are not HTML-escaped (the inbox renders them as text, so entities would show literally; review pass 2, finding
+ * A-26); email, document and notice output is escaped to neutralize injected markup. `channel` is the delivery
+ * channel, which may differ from the template's own channel.
  */
 export function renderVersion(version: { subject: string | null; body: string; variables: unknown }, vars: TemplateVariables, channel: string): Rendered {
   const missing = missingVariables(version, vars);
   if (missing.length) {
     throw errors.validation(missing.map((name) => ({ path: `variables.${name}`, message: 'Missing template variable' })), `Missing template variables: ${missing.join(', ')}`);
   }
-  const escape = channel !== 'sms';
+  const escape = !PLAIN_TEXT_CHANNELS.has(channel);
   return { subject: version.subject === null ? null : interpolate(version.subject, vars, escape), body: interpolate(version.body, vars, escape) };
 }
