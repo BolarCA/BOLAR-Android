@@ -3,6 +3,9 @@ on:
   pull_request:
   push:
     branches: [master, main]
+# Least privilege: the job only reads the checkout; artifacts are uploaded with the same token scope.
+permissions:
+  contents: read
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -36,10 +39,11 @@ jobs:
       # `pnpm build` above produces the web build the e2e server runs from
       E2E_REUSE_WEB_BUILD: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      # Third-party actions are pinned to the commit SHA of the named release tag.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with: { package_json_file: bolar-platform/package.json }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: 'lts/*', cache: 'pnpm', cache-dependency-path: bolar-platform/pnpm-lock.yaml }
       - run: pnpm install --frozen-lockfile
       - run: cp .env.example .env && sed -i "s#^DATABASE_URL=.*#DATABASE_URL=$DATABASE_URL#" .env
@@ -56,6 +60,6 @@ jobs:
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm e2e:smoke
       - run: pnpm a11y:smoke
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with: { name: playwright-report, path: bolar-platform/tests/playwright-report, retention-days: 7 }
