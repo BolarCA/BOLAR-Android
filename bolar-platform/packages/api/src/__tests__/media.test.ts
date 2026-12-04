@@ -106,4 +106,30 @@ describe('media (Day 27): upload with limits, relationship-gated access, denied 
     expect((await b.delete(`/media/${asset!.id}`)).status).toBe(404);
     expect((await b.post('/media').send({ ownerType: 'work_order', ownerId: workOrderId, fileName: 'x.png', mimeType: 'image/png', contentBase64: PNG.toString('base64') })).status).toBe(400);
   });
+
+  it('owner ids are validated before they reach a storage key (A-11); list/get signed URLs are audited as downloads (A-13); no storage key in DTOs (A-17)', async () => {
+    const m = await asUser(fx.managers.a);
+    const escape = await m.post('/media').send({ ownerType: 'inspection', ownerId: `../../org/${fx.b.id}/documents`, fileName: 'x.png', mimeType: 'image/png', contentBase64: PNG.toString('base64') });
+    expect(escape.status).toBe(400);
+    expect(escape.body.fieldErrors[0].path).toBe('body.ownerId');
+    expect((await m.get(`/media?ownerType=inspection&ownerId=${encodeURIComponent('../x')}`)).status).toBe(400);
+    expect(await prisma.mediaAsset.count({ where: { tenantOrgId: fx.a.id, ownerType: 'inspection' } })).toBe(0);
+    expect((await m.get(`/media?ownerType=work_order&ownerId=${workOrderId}&cursor=e30`)).status).toBe(400);
+
+    const before = await prisma.auditLog.count({ where: { tenantOrgId: fx.a.id, action: 'media.download' } });
+    const list = await m.get(`/media?ownerType=work_order&ownerId=${workOrderId}`);
+    expect(list.body.items.length).toBeGreaterThan(0);
+    expect(list.body.items[0].storageKey).toBeUndefined();
+    expect(list.body.items[0].tenantOrgId).toBeUndefined();
+    const listed = list.body.items.filter((i: { downloadUrl?: string }) => i.downloadUrl).map((i: { id: string }) => i.id as string);
+    const got = await m.get(`/media/${listed[0]}`);
+    expect(got.body.downloadUrl).toBeDefined();
+    expect(got.body.storageKey).toBeUndefined();
+    expect(await prisma.auditLog.count({ where: { tenantOrgId: fx.a.id, action: 'media.download' } })).toBe(before + 2);
+    const rows = await prisma.auditLog.findMany({ where: { tenantOrgId: fx.a.id, action: 'media.download' }, orderBy: { createdAt: 'desc' }, take: 2 });
+    const byVia = Object.fromEntries(rows.map((r) => [(r.metadata as { via: string }).via, r.metadata as { mediaIds?: string[]; mediaId?: string }]));
+    expect(Object.keys(byVia).sort()).toEqual(['get', 'list']);
+    expect([...(byVia.list!.mediaIds ?? [])].sort()).toEqual([...listed].sort());
+    expect(byVia.get!.mediaId).toBe(listed[0]);
+  });
 });

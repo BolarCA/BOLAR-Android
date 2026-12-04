@@ -8,6 +8,8 @@ export const MEDIA_STATUSES = ['uploading', 'uploaded', 'processed', 'failed'] a
 export const MEDIA_MAX_BYTES = 10 * 1024 * 1024;
 /** Inline base64 bodies are limited by the JSON body parser; larger files use the signed PUT URL returned on create. */
 export const MEDIA_INLINE_MAX_BYTES = 1_000_000;
+/** Owner ids are embedded in storage keys, so they are limited to plain id characters (review pass 2, finding A-11). */
+export const mediaOwnerIdSchema = idSchema.regex(/^[A-Za-z0-9_-]+$/, 'Invalid owner id');
 
 export const mediaAsset = z
   .object({
@@ -20,7 +22,7 @@ export const mediaPage = pageOf(mediaAsset, 'MediaAsset');
 
 export const createMedia = z
   .object({
-    ownerType: z.enum(MEDIA_OWNER_TYPES), ownerId: idSchema,
+    ownerType: z.enum(MEDIA_OWNER_TYPES), ownerId: mediaOwnerIdSchema,
     fileName: z.string().trim().min(1).max(200).regex(/^[^/\\\0]+$/, 'File name must not contain path separators'),
     mimeType: z.enum(MEDIA_MIME_TYPES),
     /** Inline bytes (<= 1 MB). Omit to receive a signed PUT `uploadUrl`; then call finalize. */
@@ -32,7 +34,7 @@ export const createMedia = z
 
 export const createMediaResponse = mediaAsset.extend({ uploadUrl: z.string().optional(), uploadExpiresAt: z.string().optional() }).openapi('CreateMediaResponse');
 
-export const mediaQuery = paginationQuery.extend({ ownerType: z.enum(MEDIA_OWNER_TYPES), ownerId: idSchema });
+export const mediaQuery = paginationQuery.extend({ ownerType: z.enum(MEDIA_OWNER_TYPES), ownerId: mediaOwnerIdSchema });
 
 export type MediaAssetDto = z.infer<typeof mediaAsset>;
 export type CreateMediaDto = z.infer<typeof createMedia>;

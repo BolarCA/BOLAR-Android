@@ -4,15 +4,57 @@
  * records every hit in the review queue. Notices are drafts until a different human approves them (p300).
  */
 import type { NoticeWithGuardDto, RuleHitDto } from '@bolar/contracts';
-import { errors, type Permission, type RequestContext, StateMachine } from '@bolar/shared';
+import { errors, type Permission, type RequestContext, type Role, StateMachine } from '@bolar/shared';
+import type { Notice, Prisma } from '@bolar/db';
 import { prisma, tenantDb } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
 import { toDto } from '../../shared/route.js';
 import { mostSevere } from '../compliance/engine.js';
 import { screenText } from '../compliance/fair-housing.js';
 import { evaluateAndPersist, persistHits } from '../compliance/service.js';
+import { visibleProfileWhere } from '../tenant-profile/access.js';
 
 export type NoticeStatus = 'draft' | 'pending_approval' | 'approved' | 'sent' | 'rejected' | 'canceled';
+
+/** Permissions that open the notice module at all (drafters, approvers, compliance readers). */
+export const NOTICE_READ_PERMISSIONS: readonly Permission[] = ['notice:approve', 'notice:draft', 'compliance:read'];
+/** Roles whose org/platform-scoped assignment reads every notice in the org. */
+const ORG_WIDE_NOTICE_ROLES: readonly Role[] = ['platform_admin', 'org_admin', 'compliance_officer', 'lawyer', 'property_manager'];
+
+/**
+ * Notice visibility (review pass 2, finding A-6). `compliance:read` is also held by org-scoped landlords and corporate
+ * admins, who must not read every tenant's late-rent or adverse-action letter. Org-wide staff see everything; everyone
+ * else sees the notices they drafted plus notices addressed to recipients they may see under the tenant-profile rules
+ * (lease parties at properties in their scope / `owner_of` edges, or profiles of their business account).
+ */
+export async function visibleNoticeWhere(ctx: RequestContext): Promise<Prisma.NoticeWhereInput> {
+  if (!ctx.actor || !ctx.tenantOrgId) return { id: { in: [] } };
+  if (ctx.roles.some((r) => ORG_WIDE_NOTICE_ROLES.includes(r.role) && (r.scopeType === 'org' || r.scopeType === 'platform'))) return {};
+  const permission = NOTICE_READ_PERMISSIONS.find((p) => ctx.permissions.has(p));
+  if (!permission) return { id: { in: [] } };
+  const profileWhere = await visibleProfileWhere(ctx, permission);
+  if (Object.keys(profileWhere).length === 0) return {};
+  const recipients = await tenantDb(ctx).tenantProfile.findMany({ where: profileWhere, select: { id: true } });
+  return { OR: [{ createdBy: ctx.actor.userId }, { recipientId: { in: recipients.map((r) => r.id) } }] };
+}
+
+/** Load a notice the actor may see; unknown and out-of-scope both answer 404, the latter with an access.denied audit row. */
+export async function loadVisibleNotice(ctx: RequestContext, id: string): Promise<Notice> {
+  const db = tenantDb(ctx);
+  const row = await db.notice.findFirst({ where: { id } });
+  if (!row) throw errors.notFound();
+  const visible = await db.notice.findFirst({ where: { id, ...(await visibleNoticeWhere(ctx)) }, select: { id: true } });
+  if (!visible) {
+    await audit(ctx, { action: 'access.denied', resourceType: 'notice', resourceId: row.id, outcome: 'deny', metadata: { permission: 'notice:read', reason: 'no covering role or relationship to the recipient' } });
+    throw errors.notFound();
+  }
+  return row;
+}
+
+/** Email subject for a notice delivered through the notification service. */
+export function noticeSubject(kind: string): string {
+  return `Notice: ${kind.replace(/_/g, ' ')}`;
+}
 
 export const noticeMachine = new StateMachine<NoticeStatus, Permission>([
   { from: 'draft', to: 'pending_approval', allowed: (p) => p.includes('notice:draft') },

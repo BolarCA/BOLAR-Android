@@ -198,4 +198,32 @@ describe('documents + storage (Day 26): upload/download, signed URLs, classifica
     const foreign = 'tmp/escape.txt';
     expect((await request(testApp()).put(`/storage/object?key=${encodeURIComponent(foreign)}&method=PUT&exp=${exp}&sig=${local.sign(foreign, 'PUT', exp)}`).set('Content-Type', 'text/plain').send('x')).status).toBe(404);
   });
+
+  it('staff lists are scoped (A-3), DTOs carry no storage key or tenant id (A-17), a scoped manager may delete a colleague upload in scope (A-25), vendor_for grants nothing (A-9)', async () => {
+    const m = await asUser(fx.managers.a);
+    const elm = await prisma.property.create({ data: { tenantOrgId: fx.a.id, name: 'Elm Docs', addressLine1: '1 Elm', city: 'Austin', state: 'TX', postalCode: '78702' } });
+    const elmDoc = await m.post('/documents').send({ ownerType: 'property', ownerId: elm.id, title: 'Elm roof report', fileName: 'roof.txt', mimeType: 'text/plain', contentBase64: Buffer.from('roof').toString('base64') });
+    expect(elmDoc.status).toBe(201);
+    expect(elmDoc.body.tenantOrgId).toBeUndefined();
+    expect(elmDoc.body.version.storageKey).toBeUndefined();
+    expect(elmDoc.body.version.tenantOrgId).toBeUndefined();
+    const scopedUser = await createUser(fx.a, 'property_manager', 'docs.scoped@alpha.test', { scopeType: 'property', scopeId: fx.propA.id });
+    const scoped = await asUser(scopedUser);
+    const list = await scoped.get('/documents?limit=100');
+    expect(list.status).toBe(200);
+    expect(list.body.items.length).toBeGreaterThan(0);
+    expect(list.body.items.map((d: { id: string }) => d.id)).not.toContain(elmDoc.body.id);
+    expect((await scoped.get(`/documents?ownerType=property&ownerId=${elm.id}`)).status).toBe(404);
+    expect((await scoped.get(`/documents/${elmDoc.body.id}`)).status).toBe(404);
+    expect((await scoped.get('/documents?cursor=e30')).status).toBe(400);
+    // in scope: a colleague's upload at propA can be deleted by the scoped manager (loadDocument already checked write access)
+    const mine = await m.post('/documents').send({ ownerType: 'unit', ownerId: unitId, title: 'Colleague upload', fileName: 'c.txt', mimeType: 'text/plain', contentBase64: Buffer.from('c').toString('base64') });
+    expect((await scoped.delete(`/documents/${mine.body.id}`)).status).toBe(204);
+    // a user-level vendor_for edge on the property does not open its lease documents
+    await relate(fx.a, vendorUser.id, 'vendor_for', 'property', fx.propA.id);
+    const v = await asUser(vendorUser);
+    const leaseDoc = await prisma.document.findFirstOrThrow({ where: { tenantOrgId: fx.a.id, ownerType: 'lease', ownerId: leaseId, classification: 'internal', deletedAt: null } });
+    expect((await v.get(`/documents/${leaseDoc.id}`)).status).toBe(404);
+    expect((await v.get('/documents?limit=100')).body.items.map((d: { id: string }) => d.id)).not.toContain(leaseDoc.id);
+  });
 });

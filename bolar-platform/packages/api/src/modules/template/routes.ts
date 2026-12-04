@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import { idParams, templateDetail, templatePage, templateQuery, createTemplate, createTemplateVersion, templateDecision, renderTemplate, renderedTemplate, templateVersionParams, templateKeyParams } from '@bolar/contracts';
-import { errors, toPage, decodeCursor, type RequestContext } from '@bolar/shared';
+import { errors, toPage, type RequestContext } from '@bolar/shared';
 import { defineRoute, mount, type RouteDef } from '../../shared/route.js';
 import { prisma } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
 import { templateMachine, scopeFilter, templateDto, versionDto, loadTemplate, assertEditable, approveVersion, actorRolesFor, renderTemplateKey, type VersionStatus } from './service.js';
+import { idCursorArgs } from '../property/cursor.js';
 
 export { renderTemplateKey, findApprovedVersion } from './service.js';
 export { renderVersion, missingVariables, requiredVariables, escapeHtml } from './render.js';
@@ -37,7 +38,6 @@ export const templateRoutes: RouteDef[] = [
     request: { query: templateQuery }, responses: { 200: templatePage },
     handler: async ({ query, ctx }) => {
       requireTemplateRead(ctx);
-      const c = decodeCursor<{ id: string }>(query.cursor);
       const rows = await prisma.template.findMany({
         where: {
           ...(query.scope === 'org' ? { tenantOrgId: ctx.tenantOrgId! } : query.scope === 'platform' ? { tenantOrgId: null } : scopeFilter(ctx.tenantOrgId!)),
@@ -45,7 +45,7 @@ export const templateRoutes: RouteDef[] = [
           ...(query.q ? { OR: [{ key: { contains: query.q, mode: 'insensitive' } }, { name: { contains: query.q, mode: 'insensitive' } }] } : {}),
         },
         include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
-        take: query.limit + 1, orderBy: { id: 'asc' }, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}),
+        take: query.limit + 1, orderBy: { id: 'asc' }, ...idCursorArgs(query.cursor),
       });
       const page = toPage(rows, query.limit);
       return { body: { ...page, items: page.items.map(templateDto) } };

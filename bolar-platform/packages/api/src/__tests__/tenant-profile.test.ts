@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll } from 'vitest';
-import { twoTenantFixture, createUser } from '@bolar/testing';
+import { twoTenantFixture, createUser, createUnit, relate } from '@bolar/testing';
 import { prisma } from '@bolar/db';
 import { asUser } from './helpers.js';
 
@@ -182,5 +182,57 @@ describe('tenant profiles: CRUD, sensitive field classification, self-service re
     expect((await v.get('/tenant-profiles')).status).toBe(403);
     expect((await v.get(`/tenant-profiles/${profileId}`)).status).toBe(404);
     expect((await v.post('/tenant-profiles').send({ displayName: 'x' })).status).toBe(403);
+  });
+
+  it('scoping (A-7): corp admins see their business account, landlords their owned properties, scoped managers their lease parties', async () => {
+    const admin = await asUser(fx.admins.a);
+    const ba = await prisma.businessAccount.create({ data: { tenantOrgId: fx.a.id, name: 'Acme Corp Tenant', kind: 'corporate_tenant' } });
+    const sub = await prisma.subaccount.create({ data: { tenantOrgId: fx.a.id, businessAccountId: ba.id, name: 'Acme' } });
+    const corpProfile = await admin.post('/tenant-profiles').send({ displayName: 'Acme Employee', kind: 'corporate', businessAccountId: ba.id });
+    expect(corpProfile.status).toBe(201);
+    const orgCorp = await asUser(await createUser(fx.a, 'corp_admin'));
+    expect((await orgCorp.get('/tenant-profiles?limit=100')).body.items).toHaveLength(0);
+    expect((await orgCorp.get(`/tenant-profiles/${profileId}`)).status).toBe(404);
+    const corpUser = await createUser(fx.a, 'corp_admin', 'corp@acme.test', { scopeType: 'subaccount', scopeId: sub.id });
+    const corp = await asUser(corpUser);
+    expect((await corp.get('/tenant-profiles?limit=100')).body.items.map((p: { id: string }) => p.id)).toEqual([corpProfile.body.id]);
+    expect((await corp.get(`/tenant-profiles/${profileId}`)).status).toBe(404);
+    expect(await prisma.auditLog.findFirst({ where: { action: 'access.denied', resourceType: 'tenant_profile', resourceId: profileId, actorId: corpUser.id } })).not.toBeNull();
+    // corp admins hold tenant_profile:write but status/kind/linkage/business account are staff-only fields
+    expect((await corp.patch(`/tenant-profiles/${corpProfile.body.id}`).send({ notes: 'badge issued' })).status).toBe(200);
+    expect((await corp.patch(`/tenant-profiles/${corpProfile.body.id}`).send({ status: 'blocked' })).status).toBe(403);
+    expect((await corp.post('/tenant-profiles').send({ displayName: 'Self link', userId: corpUser.id })).status).toBe(403);
+
+    // landlord: nothing until owner_of a property where the profile is a lease party
+    const landlordUser = await createUser(fx.a, 'landlord');
+    const landlord = await asUser(landlordUser);
+    expect((await landlord.get('/tenant-profiles?limit=100')).body.items).toHaveLength(0);
+    const unit = await createUnit(fx.a, fx.propA.id, '9C');
+    const lease = await prisma.lease.create({ data: { tenantOrgId: fx.a.id, propertyId: fx.propA.id, unitId: unit.id, status: 'active', startDate: new Date(), endDate: new Date(Date.now() + 365 * 86_400_000), rentCents: 100000, createdBy: fx.managers.a.id } });
+    await prisma.leaseParty.create({ data: { tenantOrgId: fx.a.id, leaseId: lease.id, tenantProfileId: profileId, role: 'primary' } });
+    await relate(fx.a, landlordUser.id, 'owner_of', 'property', fx.propA.id);
+    expect((await landlord.get('/tenant-profiles?limit=100')).body.items.map((p: { id: string }) => p.id)).toEqual([profileId]);
+    expect((await landlord.get(`/tenant-profiles/${profileId}`)).status).toBe(200);
+    expect((await landlord.get(`/tenant-profiles/${corpProfile.body.id}`)).status).toBe(404);
+    // property-scoped manager: same lease-party rule, with write access
+    const scoped = await asUser(await createUser(fx.a, 'property_manager', 'scoped.pm@alpha.test', { scopeType: 'property', scopeId: fx.propA.id }));
+    expect((await scoped.get('/tenant-profiles?limit=100')).body.items.map((p: { id: string }) => p.id)).toEqual([profileId]);
+    expect((await scoped.patch(`/tenant-profiles/${profileId}`).send({ notes: 'seen' })).status).toBe(200);
+    expect((await scoped.patch(`/tenant-profiles/${corpProfile.body.id}`).send({ notes: 'nope' })).status).toBe(404);
+    expect((await scoped.get('/tenant-profiles?cursor=e30')).status).toBe(400);
+  });
+
+  it('list reads of cleared contact data are audited once per request (A-15); businessAccountId is validated on update (A-16)', async () => {
+    const where = { action: 'sensitive.access', resourceType: 'tenant_profile', resourceId: '*', actorId: fx.admins.a.id, outcome: 'allow' };
+    const before = await prisma.auditLog.count({ where });
+    const admin = await asUser(fx.admins.a, { 'X-Access-Purpose': 'lease_administration' });
+    const list = await admin.get('/tenant-profiles?q=priya');
+    expect(list.body.items[0].email).toBe('priya.prospect@alpha.test');
+    expect(await prisma.auditLog.count({ where })).toBe(before + 1);
+    const plain = await asUser(fx.admins.a);
+    expect((await plain.get('/tenant-profiles?q=priya')).body.items[0].email).toBeNull();
+    expect(await prisma.auditLog.count({ where })).toBe(before + 1);
+    const m = await asUser(fx.managers.a);
+    expect((await m.patch(`/tenant-profiles/${profileId}`).send({ businessAccountId: 'nope' })).status).toBe(400);
   });
 });

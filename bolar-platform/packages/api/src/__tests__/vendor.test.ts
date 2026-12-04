@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import { twoTenantFixture, createUser, createUnit, createProperty, relate } from '@bolar/testing';
 import { prisma } from '@bolar/db';
 import { asUser } from './helpers.js';
+import { drainMemoryQueue } from '../shared/queue.js';
 import { evaluateAssignment, insuranceStatus } from '../modules/vendor/assignment.js';
 
 type Agent = Awaited<ReturnType<typeof asUser>>;
@@ -15,6 +16,9 @@ async function setup() {
   await relate(fx.a, tenantA.id, 'tenant_of', 'unit', unitA.id);
   const vendorUserA = await createUser(fx.a, 'vendor', 'plumber@alpha.test');
   const vendorB = await prisma.vendorProfile.create({ data: { tenantOrgId: fx.b.id, name: 'Beta Plumbing', status: 'approved', trades: ['plumbing'], insuranceExpiresAt: new Date(Date.now() + 90 * DAY) } });
+  // approved platform invite template so the invite email can be rendered and inspected
+  const invite = await prisma.template.create({ data: { key: 'invite.staff', channel: 'email', name: 'invite.staff', riskLevel: 'low', currentVersion: 1 } });
+  await prisma.templateVersion.create({ data: { templateId: invite.id, version: 1, subject: 'Invited to {{orgName}}', body: 'Accept: {{acceptUrl}}', variables: ['orgName', 'acceptUrl'], status: 'approved', approvedBy: fx.admins.a.id, approvedAt: new Date(), createdBy: fx.admins.a.id } });
   return { fx, unitA, elmA, tenantA, vendorUserA, vendorB };
 }
 
@@ -126,24 +130,42 @@ describe('vendor: rolodex, approval, contracts, invitation, assignment rules (Da
 
   it('contracts: insurance certificate updates the expiry; list is paginated and tenant-scoped', async () => {
     const until = new Date(Date.now() + 365 * DAY).toISOString();
-    const cert = await manager.post(`/vendors/${vendorId}/contracts`).send({ kind: 'insurance_certificate', storageKey: 'vendors/alpha/coi-2026.pdf', startsAt: new Date().toISOString(), endsAt: until });
+    const cert = await manager.post(`/vendors/${vendorId}/contracts`).send({ kind: 'insurance_certificate', storageKey: `org/${s.fx.a.id}/documents/vendors/alpha/coi-2026.pdf`, startsAt: new Date().toISOString(), endsAt: until });
     expect(cert.status).toBe(201); expect(cert.body.kind).toBe('insurance_certificate');
+    expect(cert.body.tenantOrgId).toBeUndefined();
     expect((await manager.get(`/vendors/${vendorId}`)).body.insuranceExpiresAt).toBe(until);
     expect((await manager.post(`/vendors/${vendorId}/contracts`).send({ kind: 'msa' })).status).toBe(400); // storageKey or documentId
-    expect((await manager.post(`/vendors/${vendorId}/contracts`).send({ kind: 'msa', documentId: 'doc_123' })).status).toBe(201);
+    // references are validated (A-18): keys outside the org prefix or with path escapes, and unknown documents, are refused
+    expect((await manager.post(`/vendors/${vendorId}/contracts`).send({ kind: 'msa', storageKey: 'vendors/alpha/msa.pdf' })).status).toBe(400);
+    expect((await manager.post(`/vendors/${vendorId}/contracts`).send({ kind: 'msa', storageKey: `org/${s.fx.a.id}/../${s.fx.b.id}/documents/x.pdf` })).status).toBe(400);
+    expect((await manager.post(`/vendors/${vendorId}/contracts`).send({ kind: 'msa', documentId: 'doc_123' })).status).toBe(400);
+    const doc = await manager.post('/documents').send({ ownerType: 'vendor', ownerId: vendorId, title: 'MSA', fileName: 'msa.txt', mimeType: 'text/plain', contentBase64: Buffer.from('msa').toString('base64') });
+    expect(doc.status).toBe(201);
+    expect((await manager.post(`/vendors/${vendorId}/contracts`).send({ kind: 'msa', documentId: doc.body.id })).status).toBe(201);
     const list = await manager.get(`/vendors/${vendorId}/contracts`);
     expect(list.body.items).toHaveLength(2);
     expect(list.body.items.map((c: { kind: string }) => c.kind).sort()).toEqual(['insurance_certificate', 'msa']);
+    expect(list.body.items.every((c: { tenantOrgId?: string }) => c.tenantOrgId === undefined)).toBe(true);
     expect((await managerB.get(`/vendors/${vendorId}/contracts`)).status).toBe(404);
     expect(await prisma.auditLog.count({ where: { action: 'vendor.contract.create', resourceId: vendorId } })).toBe(2);
   });
 
   it('invite: creates a vendor-role invitation with a 7-day token; already-linked vendors and duplicate emails are refused', async () => {
     const fresh = await manager.post('/vendors').send({ name: 'Green Lawns', trades: ['landscaping'] });
+    drainMemoryQueue();
     const inv = await manager.post(`/vendors/${fresh.body.id}/invite`).send({ email: 'Crew@GreenLawns.test' });
     expect(inv.status).toBe(201);
     expect(inv.body).toMatchObject({ role: 'vendor', status: 'pending', email: 'crew@greenlawns.test' });
     expect(inv.body.acceptUrl).toContain('token=');
+    // the raw token travels only inside the invite email (A-24): not in the domain event, not on the Notification row
+    const created = drainMemoryQueue('domain-events').map((j) => j.data as { name: string; payload: Record<string, unknown> }).find((e) => e.name === 'invitation.created');
+    expect(created?.payload.invitationId).toBe(inv.body.invitationId);
+    expect(JSON.stringify(created)).not.toContain('token=');
+    const jobs = drainMemoryQueue('notifications');
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.data).toMatchObject({ to: 'crew@greenlawns.test', body: `Accept: ${inv.body.acceptUrl}` });
+    const n = await prisma.notification.findFirstOrThrow({ where: { tenantOrgId: s.fx.a.id, templateKey: 'invite.staff' } });
+    expect(JSON.stringify(n.variables)).not.toContain('token=');
     const row = await prisma.invitation.findUnique({ where: { id: inv.body.invitationId } });
     expect(row).toMatchObject({ role: 'vendor', scopeType: 'org', tenantOrgId: s.fx.a.id });
     expect(row!.expiresAt.getTime() - Date.now()).toBeGreaterThan(6.9 * DAY);
@@ -169,5 +191,17 @@ describe('vendor: rolodex, approval, contracts, invitation, assignment rules (Da
     eligible = await manager.get(`/vendors/eligible?workOrderId=${wo.body.id}`);
     expect(alpha().reasons).toEqual(['insurance_expired']);
     expect(await prisma.auditLog.count({ where: { action: 'vendor.update', resourceId: vendorId } })).toBe(2);
+  });
+
+  it('vendor work-order list follows work-order visibility (A-5): a property-scoped manager sees only jobs at their property', async () => {
+    const onElm = await prisma.workOrder.create({ data: { tenantOrgId: s.fx.a.id, propertyId: s.elmA.id, requesterId: s.fx.managers.a.id, requesterKind: 'staff', title: 'Elm boiler', description: 'Boiler pilot light keeps going out.', category: 'hvac', status: 'assigned', assignedVendorId: vendorId } });
+    const all = await manager.get(`/vendors/${vendorId}/work-orders?limit=100`);
+    expect(all.body.items.map((w: { id: string }) => w.id)).toEqual(expect.arrayContaining([workOrderId, onElm.id]));
+    const scoped = await asUser(await createUser(s.fx.a, 'property_manager', 'scoped.vendor@alpha.test', { scopeType: 'property', scopeId: s.fx.propA.id }));
+    const mine = await scoped.get(`/vendors/${vendorId}/work-orders?limit=100`);
+    expect(mine.status).toBe(200);
+    expect(mine.body.items.map((w: { id: string }) => w.id)).toContain(workOrderId);
+    expect(mine.body.items.map((w: { id: string }) => w.id)).not.toContain(onElm.id);
+    expect((await manager.get(`/vendors/${vendorId}/work-orders?cursor=e30`)).status).toBe(400);
   });
 });

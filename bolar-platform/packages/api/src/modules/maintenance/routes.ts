@@ -4,7 +4,7 @@ import {
   workOrder, workOrderPage, workOrderDetail, workOrderEvent, workOrderEventPage, workOrderQuery, slaScanResponse, DUPLICATE_WINDOW_DAYS, WORK_ORDER_OPEN_STATUSES,
   type WorkOrderStatus, type WorkOrderPriority,
 } from '@bolar/contracts';
-import { errors, toPage, decodeCursor } from '@bolar/shared';
+import { errors, toPage } from '@bolar/shared';
 import type { Prisma, WorkOrder } from '@bolar/db';
 import { defineRoute, mount } from '../../shared/route.js';
 import { prisma, tenantDb } from '../../shared/db.js';
@@ -12,6 +12,7 @@ import { audit } from '../../shared/audit.js';
 import { requireAccess } from '../../shared/access.js';
 import { publish } from '../../shared/events.js';
 import { evaluateAssignment } from '../vendor/assignment.js';
+import { idCursorArgs } from '../property/cursor.js';
 import { workOrderMachine, allowedTransitions, type TransitionGuardContext, type WorkOrderActorKind } from './state-machine.js';
 import {
   actorKindsFor, addEvent, eventDto, isOpenStatus, isStaff, myUnitIds, requireWorkOrderManage, requireWorkOrderView, slaDueFor, toWorkOrderDtos, userNames, visibilityWhere, workOrderRef,
@@ -40,7 +41,14 @@ async function applyTransition(ctx: Parameters<typeof tenantDb>[0], wo: WorkOrde
   if (to === 'complete') data.completedAt = now;
   if (to === 'reopened') data.reopenedCount = { increment: 1 };
   if (to === 'triaged' && from === 'assigned') { data.assignedVendorId = null; data.assignedUserId = null; data.scheduledFor = null; }
-  const updated = await prisma.workOrder.update({ where: { id: wo.id }, data });
+  // Conditional update (review pass 2, finding A-22): the row must still be in `from`, so a double-clicked reopen cannot
+  // bump reopenedCount twice and a vendor `review` cannot overwrite a manager's concurrent `canceled`.
+  const result = await prisma.workOrder.updateMany({ where: { id: wo.id, tenantOrgId: ctx.tenantOrgId!, status: from }, data });
+  if (result.count === 0) {
+    const current = await prisma.workOrder.findFirst({ where: { id: wo.id, tenantOrgId: ctx.tenantOrgId! }, select: { status: true } });
+    throw errors.invalidTransition(current?.status ?? from, to);
+  }
+  const updated = await prisma.workOrder.findFirstOrThrow({ where: { id: wo.id, tenantOrgId: ctx.tenantOrgId! } });
   if (to === 'triaged' && from === 'assigned') {
     await endAssignmentEdges(ctx.tenantOrgId!, wo.id);
     await addEvent(ctx, wo.id, 'unassigned', { vendorId: wo.assignedVendorId, userId: wo.assignedUserId, reason: input.note });
@@ -73,10 +81,19 @@ export const maintenanceRoutes = [
         if (!ctx.permissions.has('maintenance:request')) throw errors.forbidden();
         const units = await myUnitIds(ctx);
         if (units.length === 0) throw errors.validation([{ path: 'body.unitId', message: 'No occupied unit is linked to your account. Contact your property manager.' }]);
-        unitId = body.unitId && units.includes(body.unitId) ? body.unitId : units[0]!;
+        // A unit the resident does not occupy is refused rather than silently swapped for another one (review pass 2, A-23).
+        if (body.unitId && !units.includes(body.unitId)) throw errors.validation([{ path: 'body.unitId', message: 'This unit is not linked to your account' }]);
+        unitId = body.unitId ?? units[0]!;
         const unit = await db.unit.findFirst({ where: { id: unitId }, select: { propertyId: true } });
         if (!unit) throw errors.validation([{ path: 'body.unitId', message: 'Unknown unit' }]);
         propertyId = unit.propertyId; requesterKind = 'tenant';
+      }
+      // Linked media must be the requester's own uploads in this org (A-23); their owner is typically the unit, since a
+      // work order cannot own media before it exists.
+      if (body.mediaIds?.length) {
+        const wanted = [...new Set(body.mediaIds)];
+        const mine = await db.mediaAsset.count({ where: { id: { in: wanted }, uploadedBy: ctx.actor!.userId, status: { not: 'failed' } } });
+        if (mine !== wanted.length) throw errors.validation([{ path: 'body.mediaIds', message: 'Every media id must be one of your own uploads' }]);
       }
       const now = new Date();
       const dupSince = new Date(now.getTime() - DUPLICATE_WINDOW_DAYS * 86_400_000);
@@ -96,7 +113,6 @@ export const maintenanceRoutes = [
   defineRoute({ method: 'get', path: '/work-orders', operationId: 'listWorkOrders', summary: 'List work orders visible to the actor (board/list with filters)', tags: ['maintenance'], auth: 'session', permission: 'work_order:read',
     request: { query: workOrderQuery }, responses: { 200: workOrderPage },
     handler: async ({ query, ctx }) => {
-      const c = decodeCursor<{ id: string }>(query.cursor);
       const now = new Date();
       const filters: Prisma.WorkOrderWhereInput[] = [await visibilityWhere(ctx)];
       if (query.status?.length) filters.push({ status: { in: query.status } });
@@ -109,7 +125,7 @@ export const maintenanceRoutes = [
       if (query.mine) filters.push({ OR: [{ requesterId: ctx.actor!.userId }, { assignedUserId: ctx.actor!.userId }] });
       if (query.overdue) filters.push({ slaDueAt: { lt: now }, status: { in: [...WORK_ORDER_OPEN_STATUSES] } });
       if (query.q) filters.push({ OR: [{ title: { contains: query.q, mode: 'insensitive' } }, { description: { contains: query.q, mode: 'insensitive' } }] });
-      const rows = await tenantDb(ctx).workOrder.findMany({ where: { AND: filters }, take: query.limit + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], ...(c ? { cursor: { id: c.id }, skip: 1 } : {}) });
+      const rows = await tenantDb(ctx).workOrder.findMany({ where: { AND: filters }, take: query.limit + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], ...idCursorArgs(query.cursor) });
       const page = toPage(rows, query.limit);
       return { body: { ...page, items: await toWorkOrderDtos(ctx.tenantOrgId!, page.items, now) } };
     } }),
@@ -242,8 +258,7 @@ export const maintenanceRoutes = [
     handler: async ({ params, query, ctx }) => {
       const wo = await loadWorkOrder(ctx, params.id);
       await requireWorkOrderView(ctx, wo);
-      const c = decodeCursor<{ id: string }>(query.cursor);
-      const rows = await prisma.workOrderEvent.findMany({ where: { tenantOrgId: ctx.tenantOrgId!, workOrderId: wo.id }, take: query.limit + 1, orderBy: { id: 'asc' }, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}) });
+      const rows = await prisma.workOrderEvent.findMany({ where: { tenantOrgId: ctx.tenantOrgId!, workOrderId: wo.id }, take: query.limit + 1, orderBy: { id: 'asc' }, ...idCursorArgs(query.cursor) });
       const page = toPage(rows, query.limit);
       const names = await userNames(ctx.tenantOrgId!, page.items.map((e) => e.actorId));
       return { body: { ...page, items: page.items.map((e) => eventDto(e, names)) } };

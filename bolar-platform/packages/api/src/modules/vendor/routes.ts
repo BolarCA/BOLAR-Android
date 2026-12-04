@@ -3,7 +3,7 @@ import {
   idParams, paginationQuery, vendorProfile, vendorPage, createVendor, updateVendor, vendorQuery, vendorContract, vendorContractPage, createVendorContract, inviteVendor, inviteVendorResponse,
   eligibleVendorsQuery, eligibleVendorsResponse, workOrderPage, WORK_ORDER_OPEN_STATUSES, type VendorProfileDto, type WorkOrderCategory,
 } from '@bolar/contracts';
-import { errors, toPage, decodeCursor } from '@bolar/shared';
+import { AppError, errors, toPage } from '@bolar/shared';
 import type { Prisma, VendorProfile } from '@bolar/db';
 import { defineRoute, mount, toDto } from '../../shared/route.js';
 import { prisma, tenantDb } from '../../shared/db.js';
@@ -11,8 +11,12 @@ import { audit } from '../../shared/audit.js';
 import { publish } from '../../shared/events.js';
 import { newOpaqueToken, hashToken } from '../../shared/tokens.js';
 import { config } from '../../config.js';
+import { logger } from '../../logger.js';
 import { evaluateAssignment, insuranceStatus, vendorCoveragePropertyIds, vendorTrades } from './assignment.js';
-import { requireWorkOrderManage, toWorkOrderDtos } from '../maintenance/service.js';
+import { requireWorkOrderManage, toWorkOrderDtos, visibilityWhere } from '../maintenance/service.js';
+import { notify } from '../notification/service.js';
+import { orgPrefix } from '../storage/adapter.js';
+import { idCursorArgs } from '../property/cursor.js';
 
 const INVITE_TTL_MS = 7 * 86_400_000;
 
@@ -60,13 +64,12 @@ export const vendorRoutes = [
   defineRoute({ method: 'get', path: '/vendors', operationId: 'listVendors', summary: 'Vendor rolodex with status/trade filters', tags: ['vendor'], auth: 'session', permission: 'vendor:read',
     request: { query: vendorQuery }, responses: { 200: vendorPage },
     handler: async ({ query, ctx }) => {
-      const c = decodeCursor<{ id: string }>(query.cursor);
       const where: Prisma.VendorProfileWhereInput = {
         ...(query.status ? { status: query.status } : {}),
         ...(query.trade ? { trades: { array_contains: [query.trade] } } : {}),
         ...(query.q ? { OR: [{ name: { contains: query.q, mode: 'insensitive' } }, { email: { contains: query.q, mode: 'insensitive' } }] } : {}),
       };
-      const rows = await tenantDb(ctx).vendorProfile.findMany({ where, take: query.limit + 1, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...(c ? { cursor: { id: c.id }, skip: 1 } : {}) });
+      const rows = await tenantDb(ctx).vendorProfile.findMany({ where, take: query.limit + 1, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...idCursorArgs(query.cursor) });
       const page = toPage(rows, query.limit);
       const counts = await openCounts(ctx.tenantOrgId!, page.items.map((v) => v.id));
       return { body: { ...page, items: page.items.map((v) => toVendorDto(v, counts.get(v.id) ?? 0)) } };
@@ -140,18 +143,23 @@ export const vendorRoutes = [
     request: { params: idParams, query: paginationQuery }, responses: { 200: vendorContractPage },
     handler: async ({ params, query, ctx }) => {
       const v = await loadVendor(ctx, params.id);
-      const c = decodeCursor<{ id: string }>(query.cursor);
-      const rows = await tenantDb(ctx).vendorContract.findMany({ where: { vendorId: v.id }, take: query.limit + 1, orderBy: { id: 'desc' }, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}) });
-      return { body: toDto(toPage(rows, query.limit)) };
+      const rows = await tenantDb(ctx).vendorContract.findMany({ where: { vendorId: v.id }, take: query.limit + 1, orderBy: { id: 'desc' }, ...idCursorArgs(query.cursor) });
+      return { body: toDto(toPage(rows, query.limit), ['tenantOrgId']) };
     } }),
   defineRoute({ method: 'post', path: '/vendors/:id/contracts', operationId: 'createVendorContract', summary: 'Attach contract metadata (file via storage key or documents module id)', tags: ['vendor'], auth: 'session', permission: 'vendor:write',
     request: { params: idParams, body: createVendorContract }, responses: { 201: vendorContract },
     handler: async ({ params, body, ctx }) => {
       const v = await loadVendor(ctx, params.id);
-      const row = await tenantDb(ctx).vendorContract.create({ data: { tenantOrgId: ctx.tenantOrgId!, vendorId: v.id, kind: body.kind, storageKey: body.storageKey ?? `document:${body.documentId}`, documentId: body.documentId ?? null, startsAt: body.startsAt ? new Date(body.startsAt) : null, endsAt: body.endsAt ? new Date(body.endsAt) : null } });
+      const db = tenantDb(ctx);
+      // References are validated inside the tenant (review pass 2, finding A-18): a document id must name a live document
+      // of this org and a free-form storage key must sit under the org prefix, so nothing here can ever point at another
+      // tenant's object or at a document that does not exist.
+      if (body.documentId && !(await db.document.findFirst({ where: { id: body.documentId, deletedAt: null }, select: { id: true } }))) throw errors.validation([{ path: 'body.documentId', message: 'Unknown document' }]);
+      if (body.storageKey && (!body.storageKey.startsWith(orgPrefix(ctx.tenantOrgId!)) || body.storageKey.split('/').some((seg) => seg === '' || seg === '.' || seg === '..'))) throw errors.validation([{ path: 'body.storageKey', message: 'Storage key must be an object under this organization prefix' }]);
+      const row = await db.vendorContract.create({ data: { tenantOrgId: ctx.tenantOrgId!, vendorId: v.id, kind: body.kind, storageKey: body.storageKey ?? `document:${body.documentId}`, documentId: body.documentId ?? null, startsAt: body.startsAt ? new Date(body.startsAt) : null, endsAt: body.endsAt ? new Date(body.endsAt) : null } });
       if (body.kind === 'insurance_certificate' && body.endsAt) await prisma.vendorProfile.update({ where: { id: v.id }, data: { insuranceExpiresAt: new Date(body.endsAt) } });
-      await audit(ctx, { action: 'vendor.contract.create', resourceType: 'vendor', resourceId: v.id, after: { contractId: row.id, kind: row.kind, endsAt: row.endsAt } });
-      return { status: 201, body: toDto(row) };
+      await audit(ctx, { action: 'vendor.contract.create', resourceType: 'vendor', resourceId: v.id, after: { contractId: row.id, kind: row.kind, documentId: row.documentId, endsAt: row.endsAt } });
+      return { status: 201, body: toDto(row, ['tenantOrgId']) };
     } }),
 
   defineRoute({ method: 'post', path: '/vendors/:id/invite', operationId: 'inviteVendor', summary: 'Invite the vendor to the vendor portal (vendor role, 7-day token)', tags: ['vendor'], auth: 'mfa', permission: 'vendor:write',
@@ -168,7 +176,24 @@ export const vendorRoutes = [
       if (!v.email) await prisma.vendorProfile.update({ where: { id: v.id }, data: { email: body.email } });
       await audit(ctx, { action: 'vendor.invite', resourceType: 'vendor', resourceId: v.id, after: { invitationId: inv.id, role: 'vendor' } });
       const acceptUrl = `${config().WEB_BASE_URL}/accept-invite?token=${token}`;
-      await publish(ctx, 'invitation.created', { invitationId: inv.id, acceptUrl, templateKey: 'invite.staff', vendorId: v.id });
+      // The raw token travels only inside the invite email (review pass 2, finding A-24): the API sends it itself with the
+      // token as a secret (never persisted) variable, and the domain event carries just the invitation id. The worker's
+      // reaction to `invitation.created` uses the same idempotency key, so it deduplicates against this notification
+      // instead of sending a second mail without a link.
+      const org = await prisma.tenantOrg.findFirst({ where: { id: ctx.tenantOrgId! }, select: { name: true } });
+      try {
+        await notify(ctx, {
+          recipientAddress: inv.email, channel: 'email', templateKey: 'invite.staff',
+          variables: { orgName: org?.name ?? '', name: inv.email.split('@')[0] ?? 'there', expiresAt: inv.expiresAt.toISOString().slice(0, 10) },
+          secretVariables: { acceptUrl },
+          idempotencyKey: `${ctx.requestId}:invite.staff:${inv.email}`.slice(0, 160),
+        });
+      } catch (err) {
+        // No approved invite template yet: the invitation stands (acceptUrl is returned to the inviter outside production).
+        if (!(err instanceof AppError && err.code === 'validation_error')) throw err;
+        logger.warn({ invitationId: inv.id, requestId: ctx.requestId, err: err.message }, 'vendor invite email not sent');
+      }
+      await publish(ctx, 'invitation.created', { invitationId: inv.id, templateKey: 'invite.staff', vendorId: v.id });
       // Linking VendorProfile.userId when the invite is accepted is handled by the integrator (see docs/qa/maintenance-qa.md);
       // until then a manager can link the created login with PATCH /vendors/:id {userId}.
       return { status: 201, body: { invitationId: inv.id, email: inv.email, role: 'vendor' as const, status: 'pending' as const, expiresAt: inv.expiresAt.toISOString(), ...(config().NODE_ENV !== 'production' ? { acceptUrl } : {}) } };
@@ -178,8 +203,9 @@ export const vendorRoutes = [
     request: { params: idParams, query: paginationQuery }, responses: { 200: workOrderPage },
     handler: async ({ params, query, ctx }) => {
       const v = await loadVendor(ctx, params.id);
-      const c = decodeCursor<{ id: string }>(query.cursor);
-      const rows = await tenantDb(ctx).workOrder.findMany({ where: { assignedVendorId: v.id }, take: query.limit + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], ...(c ? { cursor: { id: c.id }, skip: 1 } : {}) });
+      // Same visibility as GET /work-orders (review pass 2, finding A-5): a property-scoped manager sees only the vendor's
+      // jobs at properties they cover.
+      const rows = await tenantDb(ctx).workOrder.findMany({ where: { AND: [{ assignedVendorId: v.id }, await visibilityWhere(ctx)] }, take: query.limit + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], ...idCursorArgs(query.cursor) });
       const page = toPage(rows, query.limit);
       return { body: { ...page, items: await toWorkOrderDtos(ctx.tenantOrgId!, page.items) } };
     } }),

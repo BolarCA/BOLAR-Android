@@ -20,6 +20,16 @@
     "reason": "Finance summary KPI aggregates outstanding invoices with a 4-column select; same follow-up as the aging summary."
   },
   {
+    "file": "maintenance/service.ts",
+    "model": "property",
+    "reason": "Staff work-order scope: properties inside the actor's portfolios/subaccounts (select id) consumed as an id list for visibility filtering; bounded by the actor's holdings. Same follow-up as document/owner-access.ts (push scoping into SQL)."
+  },
+  {
+    "file": "notice/service.ts",
+    "model": "tenantProfile",
+    "reason": "Scoped notice visibility (review A-6): recipients a non-org-wide reader may see (lease parties at their properties, their business account), select id only; Notice.recipientId has no Prisma relation so the filter cannot be expressed in SQL yet. Follow-up: add the relation and filter server-side."
+  },
+  {
     "file": "lease/service.ts",
     "model": "relationshipEdge",
     "reason": "ReBAC edges of the current actor: `base` carries subjectType=user and subjectId=ctx.actor.userId, so the set is the actor's own relationships."
