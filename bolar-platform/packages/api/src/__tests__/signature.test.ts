@@ -4,7 +4,7 @@ import { twoTenantFixture, createUser, createUnit, type UserFixture } from '@bol
 import { prisma } from '@bolar/db';
 import { MockSignatureProvider } from '@bolar/integrations';
 import { asUser, testApp } from './helpers.js';
-import { signatureProvider } from '../modules/signature/routes.js';
+import { handleSignatureWebhook, signatureProvider } from '../modules/signature/routes.js';
 
 type Api = Awaited<ReturnType<typeof asUser>>;
 
@@ -126,6 +126,19 @@ describe('signature: envelopes linked to lease versions and idempotent DocuSign 
     const unknown = await webhook('env_mock_does_not_exist', 'envelope-completed');
     expect(unknown.body.outcome).toBe('ignored');
     expect((await m.post(`/leases/${leaseId}/transition`).send({ to: 'canceled' })).status).toBe(200);
+  });
+
+  it('a webhook whose tenant metadata names another org never moves this org\'s lease (B-21)', async () => {
+    const leaseId = await approvedLease('2035-01-01', '2035-12-31');
+    const env = (await m.post(`/leases/${leaseId}/envelopes`).send({})).body as { id: string; externalId: string };
+    const forged = await handleSignatureWebhook({ provider: 'docusign', externalId: `${env.externalId}:forged`, type: 'envelope-completed', payload: { envelopeId: env.externalId, tenantOrgId: fx.b.id, envelopeSummary: { status: 'completed' } }, signatureOk: true, receivedAt: new Date().toISOString() });
+    expect(forged).toBe('ignored');
+    expect((await prisma.lease.findUniqueOrThrow({ where: { id: leaseId } })).status).toBe('sent');
+    expect((await prisma.signatureEnvelope.findUniqueOrThrow({ where: { id: env.id } })).status).toBe('sent');
+    // the same event carrying the right tenant (as DocuSign echoes our custom field) is applied
+    const genuine = await handleSignatureWebhook({ provider: 'docusign', externalId: `${env.externalId}:genuine`, type: 'envelope-completed', payload: { envelopeId: env.externalId, envelopeSummary: { status: 'completed', customFields: { textCustomFields: [{ name: 'tenantOrgId', value: fx.a.id }] } } }, signatureOk: true, receivedAt: new Date().toISOString() });
+    expect(genuine).toBe('processed');
+    expect((await prisma.lease.findUniqueOrThrow({ where: { id: leaseId } })).status).toBe('signed');
   });
 
   it('permissions: landlord cannot send, tenant party can list envelopes but not create, org B is isolated, sending needs terms', async () => {

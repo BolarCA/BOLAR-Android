@@ -44,7 +44,20 @@ async function withOrgSlugs<T extends { tenantOrgId: string | null }>(rows: T[])
   return rows.map((r) => ({ ...r, orgSlug: r.tenantOrgId ? (slugs.get(r.tenantOrgId) ?? null) : null }));
 }
 
-async function serializeSupportSessions(rows: { id: string; tenantOrgId: string; agentUserId: string; reason: string; approvedBy: string | null; startedAt: Date; endsAt: Date; endedAt: Date | null }[]) {
+type SupportSessionRow = { id: string; tenantOrgId: string; agentUserId: string; reason: string; approvedBy: string | null; approvedAt: Date | null; startedAt: Date; endsAt: Date; endedAt: Date | null };
+
+/**
+ * A session is honoured only once a platform admin other than the agent approved it (B-11). Platform admins' own
+ * sessions are self-approved on creation (they can act cross-tenant without a session anyway; the session only tags
+ * their context). `active` therefore means approved, not ended and not expired.
+ */
+export function supportSessionStatus(r: SupportSessionRow, now = Date.now()): 'pending_approval' | 'active' | 'ended' | 'expired' {
+  if (r.endedAt) return 'ended';
+  if (r.endsAt.getTime() <= now) return 'expired';
+  return r.approvedBy ? 'active' : 'pending_approval';
+}
+
+async function serializeSupportSessions(rows: SupportSessionRow[]) {
   const now = Date.now();
   const orgIds = [...new Set(rows.map((r) => r.tenantOrgId))];
   const agentIds = [...new Set(rows.map((r) => r.agentUserId))];
@@ -54,7 +67,7 @@ async function serializeSupportSessions(rows: { id: string; tenantOrgId: string;
   ]);
   const orgMap = new Map(orgs.map((o) => [o.id, o]));
   const agentMap = new Map(agents.map((a) => [a.id, a]));
-  return rows.map((r) => ({ ...toDto(r), active: !r.endedAt && r.endsAt.getTime() > now, org: orgMap.get(r.tenantOrgId) ?? null, agent: agentMap.get(r.agentUserId) ?? null }));
+  return rows.map((r) => { const status = supportSessionStatus(r, now); return { ...toDto(r), status, active: status === 'active', org: orgMap.get(r.tenantOrgId) ?? null, agent: agentMap.get(r.agentUserId) ?? null }; });
 }
 
 export const platformRoutes = [
@@ -70,7 +83,7 @@ export const platformRoutes = [
         prisma.tenantOrg.count({ where: { status: 'active' } }),
         prisma.userProfile.count({ where: { status: 'active' } }),
         prisma.session.count({ where: { revokedAt: null, expiresAt: { gt: now } } }),
-        prisma.supportSession.count({ where: { endedAt: null, endsAt: { gt: now } } }),
+        prisma.supportSession.count({ where: { endedAt: null, endsAt: { gt: now }, approvedBy: { not: null } } }),
       ]);
       const status = Object.values(checks).every((c) => c === 'ok') ? 'ok' : 'degraded';
       return { body: { status, checks, counts: { orgs, activeOrgs, users, activeSessions, activeSupportSessions }, queueDriver: config().QUEUE_DRIVER, version: process.env.npm_package_version ?? '0.1.0', generatedAt: now.toISOString(), requestId: ctx.requestId } };
@@ -129,7 +142,7 @@ export const platformRoutes = [
         where: {
           ...(isPlatformAdmin(ctx) ? {} : { agentUserId: ctx.actor!.userId }),
           ...(query.tenantOrgId ? { tenantOrgId: query.tenantOrgId } : {}),
-          ...(query.active === 'true' ? { endedAt: null, endsAt: { gt: now } } : query.active === 'false' ? { OR: [{ endedAt: { not: null } }, { endsAt: { lte: now } }] } : {}),
+          ...(query.active === 'true' ? { endedAt: null, endsAt: { gt: now }, approvedBy: { not: null } } : query.active === 'false' ? { OR: [{ endedAt: { not: null } }, { endsAt: { lte: now } }, { approvedBy: null }] } : {}),
         },
         take: query.limit + 1, orderBy: { id: 'desc' }, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}),
       });
@@ -145,14 +158,36 @@ export const platformRoutes = [
       const now = new Date();
       const existing = await prisma.supportSession.findFirst({ where: { tenantOrgId: org.id, agentUserId: ctx.actor!.userId, endedAt: null, endsAt: { gt: now } }, select: { id: true } });
       if (existing) throw errors.conflict('You already have an active support session for this organization');
-      const row = await prisma.supportSession.create({ data: { tenantOrgId: org.id, agentUserId: ctx.actor!.userId, reason: body.reason, approvedBy: isPlatformAdmin(ctx) ? ctx.actor!.userId : null, startedAt: now, endsAt: new Date(now.getTime() + body.durationMinutes * 60_000) } });
+      // Agent-started sessions wait for a platform admin's approval (B-11); platform admins self-approve.
+      const selfApproved = isPlatformAdmin(ctx);
+      const row = await prisma.supportSession.create({ data: { tenantOrgId: org.id, agentUserId: ctx.actor!.userId, reason: body.reason, approvedBy: selfApproved ? ctx.actor!.userId : null, approvedAt: selfApproved ? now : null, startedAt: now, endsAt: new Date(now.getTime() + body.durationMinutes * 60_000) } });
       invalidateUserCache(ctx.actor!.userId);
-      const meta = { reason: body.reason, durationMinutes: body.durationMinutes, targetOrgId: org.id, targetOrgSlug: org.slug, agentUserId: ctx.actor!.userId };
+      const meta = { reason: body.reason, durationMinutes: body.durationMinutes, targetOrgId: org.id, targetOrgSlug: org.slug, agentUserId: ctx.actor!.userId, status: supportSessionStatus(row) };
       // Visible in the supported org's audit log and in the platform log.
       await audit(ctx, { action: 'support.session_started', resourceType: 'support_session', resourceId: row.id, tenantOrgId: org.id, metadata: meta });
       if (ctx.tenantOrgId !== org.id) await audit(ctx, { action: 'support.session_started', resourceType: 'support_session', resourceId: row.id, metadata: meta });
       await publish({ ...ctx, tenantOrgId: org.id }, 'support.session_started', { supportSessionId: row.id, ...meta, endsAt: row.endsAt.toISOString() });
       return { status: 201, body: (await serializeSupportSessions([row]))[0] };
+    } }),
+  defineRoute({ method: 'post', path: '/support-sessions/:id/approve', operationId: 'approveSupportSession', summary: 'Approve a pending support session (platform admin other than the agent); only approved sessions grant cross-tenant access', tags: ['platform'], auth: 'mfa', permission: 'platform:admin',
+    request: { params: idParams }, responses: { 200: supportSession },
+    handler: async ({ params, ctx }) => {
+      await requirePlatformActor(ctx, 'approving a support session');
+      const row = await prisma.supportSession.findUnique({ where: { id: params.id } });
+      if (!row) {
+        await audit(ctx, { action: 'access.denied', resourceType: 'support_session', resourceId: params.id, outcome: 'deny', metadata: { permission: 'platform:admin', reason: 'unknown session' } });
+        throw errors.notFound();
+      }
+      if (row.agentUserId === ctx.actor!.userId) throw errors.forbidden('A support session must be approved by a different platform admin than the agent');
+      const status = supportSessionStatus(row);
+      if (status !== 'pending_approval') throw errors.invalidTransition(status, 'active');
+      const approved = await prisma.supportSession.update({ where: { id: row.id }, data: { approvedBy: ctx.actor!.userId, approvedAt: new Date() } });
+      invalidateUserCache(row.agentUserId);
+      const meta = { targetOrgId: row.tenantOrgId, agentUserId: row.agentUserId, approvedBy: ctx.actor!.userId, endsAt: row.endsAt.toISOString() };
+      await audit(ctx, { action: 'support.session_approved', resourceType: 'support_session', resourceId: row.id, tenantOrgId: row.tenantOrgId, metadata: meta });
+      if (ctx.tenantOrgId !== row.tenantOrgId) await audit(ctx, { action: 'support.session_approved', resourceType: 'support_session', resourceId: row.id, metadata: meta });
+      await publish({ ...ctx, tenantOrgId: row.tenantOrgId }, 'support.session_approved', { supportSessionId: row.id, ...meta });
+      return { status: 200, body: (await serializeSupportSessions([approved]))[0] };
     } }),
   defineRoute({ method: 'post', path: '/support-sessions/:id/end', operationId: 'endSupportSession', summary: 'End a support session early (the agent or a platform admin)', tags: ['platform'], auth: 'mfa', permission: 'support_session:start',
     request: { params: idParams }, responses: { 200: supportSession },

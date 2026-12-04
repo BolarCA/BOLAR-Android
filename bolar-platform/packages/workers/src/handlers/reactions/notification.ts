@@ -22,7 +22,10 @@ async function send(event: DomainEvent, ctx: JobContext, input: Omit<NotifyInput
     const n = await notify(systemContext(event.tenantOrgId, event.requestId), { ...input, idempotencyKey });
     ctx.logger.info({ event: event.name, notificationId: n.id, status: n.status, templateKey: input.templateKey, recipientId: recipient.startsWith('ext:') ? 'external' : recipient }, 'notification reaction');
   } catch (err) {
-    ctx.logger.warn({ event: event.name, templateKey: input.templateKey, err: err instanceof Error ? err.message : 'unknown' }, 'notification reaction failed');
+    // Rethrow after logging (B-18): a swallowed error completed the job and BullMQ never retried, so a transient DB or
+    // template failure silently lost the notification. The reaction is idempotent by key, so the retry is safe.
+    ctx.logger.warn({ event: event.name, templateKey: input.templateKey, err: err instanceof Error ? err.message : 'unknown' }, 'notification reaction failed; job will retry');
+    throw err;
   }
 }
 

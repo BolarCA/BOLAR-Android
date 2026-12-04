@@ -62,7 +62,9 @@ export const reportingRoutes: RouteDef[] = [
     responses: { 200: reportKpis },
     handler: async ({ ctx }) => {
       const scope = await reportingScope(ctx);
-      await ensureFresh();
+      // Only staff trigger the cross-tenant materialized-view refresh inline (B-26); landlords read what the worker and
+      // staff have refreshed (`refreshedAt` tells them how fresh it is), so polling the dashboard cannot drive rpt_refresh_all().
+      if (isReportingStaff(ctx)) await ensureFresh();
       return { body: await headlineKpis(ctx.tenantOrgId!, scope, isReportingStaff(ctx)) };
     } }),
   defineRoute({ method: 'post', path: '/reports/refresh', operationId: 'refreshReports', summary: 'Refresh every reporting materialized view (staff only)', tags: TAGS, auth: 'session', permission: 'finance:read',

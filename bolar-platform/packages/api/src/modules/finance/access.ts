@@ -2,13 +2,14 @@ import { errors, type Permission, type RequestContext, type Role } from '@bolar/
 import { Prisma } from '@bolar/db';
 import { prisma } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
+import { propertyScopeWhere, resolvePropertyScope } from '../property/access.js';
 
 /**
  * Finance access model (blueprint p20/p31). `finance:read` is held by staff *and* by tenants/landlords,
  * so lists are narrowed by relationship for non-staff roles:
  *  - staff roles (bookkeeper, admins, property manager) see the whole org;
  *  - tenants see invoices/payments of leases they are party to (`tenant_of` edge or TenantProfile.userId);
- *  - landlords see invoices of properties they own (`owner_of` edge or Property.ownerUserId).
+ *  - landlords see invoices of properties they own (`landlordPropertyScope`, shared with reporting).
  * Ledger, chart of accounts and reconciliation views are staff-only. Bank data needs `bank:read`.
  */
 const STAFF_ROLES: readonly Role[] = ['platform_admin', 'org_admin', 'subaccount_admin', 'property_manager', 'bookkeeper', 'support_agent'];
@@ -19,24 +20,36 @@ export function isFinanceStaff(ctx: RequestContext): boolean {
   return ctx.roles.some((r) => STAFF_ROLES.includes(r.role));
 }
 
+/**
+ * The one definition of "properties a landlord owns" (B-27), shared by finance and reporting: the property module's
+ * scope resolution (property/subaccount-scoped assignments, `owner_of` property and portfolio edges, management
+ * edges) plus `Property.ownerUserId`. An org-scoped landlord role on its own owns nothing (`all: false`); `all: true`
+ * only comes from a non-landlord org-wide role that grants property:read.
+ */
+export async function landlordPropertyScope(ctx: RequestContext): Promise<{ all: true } | { all: false; propertyIds: string[] }> {
+  if (!ctx.actor || !ctx.tenantOrgId) return { all: false, propertyIds: [] };
+  const scope = await resolvePropertyScope(ctx, 'property:read');
+  if (scope.all) return { all: true };
+  const owned = await prisma.property.findMany({ where: { tenantOrgId: ctx.tenantOrgId, OR: [propertyScopeWhere(scope), { ownerUserId: ctx.actor.userId }] }, select: { id: true }, take: 1000 });
+  return { all: false, propertyIds: owned.map((p) => p.id) };
+}
+
 export async function financeScope(ctx: RequestContext): Promise<FinanceScope> {
   if (!ctx.actor || !ctx.tenantOrgId) throw errors.unauthenticated();
   if (isFinanceStaff(ctx)) return { kind: 'org' };
   const now = new Date();
   const edges = await prisma.relationshipEdge.findMany({
     where: {
-      tenantOrgId: ctx.tenantOrgId, subjectType: 'user', subjectId: ctx.actor.userId, relation: { in: ['tenant_of', 'occupant_of', 'owner_of'] },
+      tenantOrgId: ctx.tenantOrgId, subjectType: 'user', subjectId: ctx.actor.userId, relation: { in: ['tenant_of', 'occupant_of'] },
       AND: [{ OR: [{ startsAt: null }, { startsAt: { lte: now } }] }, { OR: [{ endsAt: null }, { endsAt: { gt: now } }] }],
     },
     select: { relation: true, objectType: true, objectId: true },
   });
   const leaseIds = new Set<string>();
-  const propertyIds = new Set<string>();
   const unitIds: string[] = [];
   for (const e of edges) {
-    if ((e.relation === 'tenant_of' || e.relation === 'occupant_of') && e.objectType === 'lease') leaseIds.add(e.objectId);
+    if (e.objectType === 'lease') leaseIds.add(e.objectId);
     else if (e.relation === 'tenant_of' && e.objectType === 'unit') unitIds.push(e.objectId);
-    else if (e.relation === 'owner_of' && e.objectType === 'property') propertyIds.add(e.objectId);
   }
   if (unitIds.length) {
     const leases = await prisma.lease.findMany({ where: { tenantOrgId: ctx.tenantOrgId, unitId: { in: unitIds } }, select: { id: true } });
@@ -47,9 +60,9 @@ export async function financeScope(ctx: RequestContext): Promise<FinanceScope> {
     const parties = await prisma.leaseParty.findMany({ where: { tenantOrgId: ctx.tenantOrgId, tenantProfileId: { in: profiles.map((p) => p.id) } }, select: { leaseId: true } });
     for (const p of parties) leaseIds.add(p.leaseId);
   }
-  const owned = await prisma.property.findMany({ where: { tenantOrgId: ctx.tenantOrgId, ownerUserId: ctx.actor.userId }, select: { id: true } });
-  for (const p of owned) propertyIds.add(p.id);
-  return { kind: 'scoped', leaseIds: [...leaseIds], propertyIds: [...propertyIds] };
+  const landlord = ctx.roles.some((r) => r.role === 'landlord') ? await landlordPropertyScope(ctx) : { all: false as const, propertyIds: [] };
+  if (landlord.all) return { kind: 'org' };
+  return { kind: 'scoped', leaseIds: [...leaseIds], propertyIds: landlord.propertyIds };
 }
 
 /** Prisma `where` fragment restricting invoices to the actor's scope. Returns null when the scope is empty. */

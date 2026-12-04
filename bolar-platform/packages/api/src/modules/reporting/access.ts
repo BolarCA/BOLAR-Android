@@ -1,13 +1,12 @@
 import { errors, type Permission, type RequestContext, type Role } from '@bolar/shared';
 import { Prisma } from '@bolar/db';
-import { prisma } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
-import { propertyScopeWhere, resolvePropertyScope } from '../property/access.js';
+import { landlordPropertyScope } from '../finance/access.js';
 
 /**
  * Reporting access model (blueprint Days 75-90 "tenant filters").
  *  - staff roles see the whole org;
- *  - landlords see rows of properties they are `owner_of` (property or portfolio edge) or own via `Property.ownerUserId`;
+ *  - landlords see rows of the properties `landlordPropertyScope` resolves (one definition shared with finance, B-27);
  *  - everyone else holding `finance:read` (tenants, corporate admins, ...) is denied with an `access.denied` audit row.
  * Every SQL statement the module runs is additionally filtered by `"tenantOrgId" = ctx.tenantOrgId`.
  */
@@ -29,13 +28,9 @@ export async function reportingScope(ctx: RequestContext, permission: Permission
   if (!ctx.actor || !ctx.tenantOrgId) throw errors.unauthenticated();
   if (isReportingStaff(ctx)) return { kind: 'org' };
   if (!ctx.roles.some((r) => r.role === 'landlord')) return denyReporting(ctx, permission, 'reports are available to staff and landlords only');
-  const scope = await resolvePropertyScope(ctx, 'property:read');
+  const scope = await landlordPropertyScope(ctx);
   if (scope.all) return { kind: 'org' };
-  const owned = await prisma.property.findMany({
-    where: { tenantOrgId: ctx.tenantOrgId, OR: [propertyScopeWhere(scope), { ownerUserId: ctx.actor.userId }] },
-    select: { id: true },
-  });
-  return { kind: 'properties', propertyIds: owned.map((p) => p.id) };
+  return { kind: 'properties', propertyIds: scope.propertyIds };
 }
 
 /** Staff-only surfaces (AR aging, compliance hits, refresh). */

@@ -43,11 +43,18 @@ describe('sensitive access gate (Day 14)', () => {
     await expect(requireSensitiveAccess(noPurpose, { resourceType: 'tenant_profile', resourceId: 'tp_9', classification: 'confidential' }, 'tenant_profile:read_sensitive')).rejects.toMatchObject({ code: 'review_required' });
   });
 
-  it('requests list is scoped: requesters see own, approvers see all', async () => {
+  it('requests list is scoped: requesters see own, approvers see all; ?mine=false really means the whole queue (B-25)', async () => {
     const m = await asUser(fx.managers.a);
     const mine = await m.get('/sensitive-access/requests');
     expect(mine.body.items.every((r: { actorId: string }) => r.actorId === fx.managers.a.id)).toBe(true);
+    expect(mine.body.items.length).toBeGreaterThan(0);
     const b = await asUser(fx.managers.b);
     expect((await b.get('/sensitive-access/requests')).body.items).toHaveLength(0);
+    const approver = await asUser(await createUser(fx.a, 'lawyer'));
+    const whole = await approver.get('/sensitive-access/requests?mine=false');
+    expect(whole.status).toBe(200);
+    expect(whole.body.items.length).toBe(mine.body.items.length);
+    expect((await approver.get('/sensitive-access/requests?mine=true')).body.items).toHaveLength(0);
+    expect((await approver.get('/sensitive-access/requests?mine=yes')).status).toBe(400);
   });
 });

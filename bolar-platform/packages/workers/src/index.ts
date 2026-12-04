@@ -19,9 +19,11 @@ const connection = { url: process.env.REDIS_URL ?? 'redis://localhost:6379' };
 const idempotencyDriver = (process.env.QUEUE_DRIVER === 'memory' ? 'memory' : (process.env.WORKER_IDEMPOTENCY_DRIVER ?? 'auto')) as 'memory' | 'redis' | 'auto';
 const processedJobs = await createProcessedJobStore(process.env.REDIS_URL ?? 'redis://localhost:6379', idempotencyDriver, logger);
 const idempotencyTtl = Number(process.env.WORKER_IDEMPOTENCY_TTL_SECONDS ?? 86_400);
+// A claim that is never completed (worker crash mid-handler) blocks the redelivery only this long (B-12).
+const idempotencyInFlight = Number(process.env.WORKER_IDEMPOTENCY_INFLIGHT_SECONDS ?? 600);
 
 const workers = Object.entries(handlers).map(([queue, handler]) => {
-  const run = withIdempotency(queue, async (job: Job) => handler(job.data as never, { logger: logger.child({ queue, jobId: job.id }) }), { store: processedJobs, ttlSeconds: idempotencyTtl, logger });
+  const run = withIdempotency(queue, async (job: Job) => handler(job.data as never, { logger: logger.child({ queue, jobId: job.id }) }), { store: processedJobs, ttlSeconds: idempotencyTtl, inFlightSeconds: idempotencyInFlight, logger });
   const w = new Worker(queue, async (job: Job) => { await run(job, job.id); }, { connection, concurrency: Number(process.env.WORKER_CONCURRENCY ?? 5) });
   w.on('failed', (job, err) => logger.error({ queue, jobId: job?.id, attemptsMade: job?.attemptsMade, err: err.message }, 'job failed'));
   w.on('completed', (job) => logger.debug({ queue, jobId: job.id }, 'job completed'));

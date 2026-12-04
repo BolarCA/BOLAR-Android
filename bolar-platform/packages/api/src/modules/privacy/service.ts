@@ -113,7 +113,7 @@ export async function fulfill(ctx: RequestContext, requestId: string) {
   const ids = discovery.ids ?? { leaseIds: [], documentIds: [], notificationIds: [] };
   const actions: Record<string, unknown> = {};
   if (req.kind === 'deletion') {
-    const exceptions = (Array.isArray(req.exceptionsJson) ? req.exceptionsJson : []) as PrivacyException[];
+    const exceptions = (Array.isArray(req.exceptionsJson) ? req.exceptionsJson : []) as unknown as PrivacyException[];
     if (req.decision === 'approved' && exceptions.some((e) => e.type === 'legal_hold')) {
       await audit(ctx, { action: 'privacy_request.fulfill_blocked', resourceType: 'privacy_request', resourceId: req.id, outcome: 'deny', metadata: { reason: 'legal_hold exceptions on a fully approved deletion; decide partial or release the hold' } });
       throw errors.legalHold('Deletion was approved in full but legal holds cover part of the subject data; record a partial decision or release the holds first');

@@ -59,7 +59,11 @@ describe('evidence packet export (Day 50): approval gate, manifest completeness,
     const detail = await l.get(`/exports/${jobId}`);
     expect(detail.status).toBe(200);
     const m = detail.body.manifestJson;
-    expect(m.counts).toMatchObject({ files: 2, subjects: 1 });
+    expect(m.counts).toMatchObject({ files: 2, filesTotal: 2, subjects: 1 });
+    // Nothing was capped: the manifest says so explicitly (B-22).
+    expect(m.truncated).toEqual({ files: false, auditEvents: false });
+    expect(m.complete).toBe(true);
+    expect(m.counts.auditEventsTotal).toBe(m.counts.auditEvents);
     expect(m.files.map((f: { documentId: string }) => f.documentId).sort()).toEqual(a.docs.map((d) => d.id).sort());
     expect(m.files.every((f: { sha256: string | null; storageKey: string | null }) => f.sha256 && f.storageKey)).toBe(true);
     expect(m.files.map((f: { documentId: string }) => f.documentId)).not.toEqual(expect.arrayContaining(b.docs.map((d) => d.id)));
@@ -80,6 +84,23 @@ describe('evidence packet export (Day 50): approval gate, manifest completeness,
     expect(await prisma.auditLog.findFirst({ where: { action: 'export.completed', resourceId: jobId } })).not.toBeNull();
     expect(await prisma.auditLog.findFirst({ where: { action: 'export.approved', resourceId: jobId } })).not.toBeNull();
     expect(await prisma.auditLog.findFirst({ where: { action: 'export.downloaded', resourceId: jobId, actorId: lawyer.id } })).not.toBeNull();
+  });
+
+  it('redaction is limited to subject fields: structural manifest keys cannot be requested or stripped (B-23)', async () => {
+    const l = await asUser(lawyer);
+    for (const field of ['auditEvents', 'sha256', 'legalHold', 'files']) {
+      expect((await l.post('/exports').send({ kind: 'evidence_packet', sourceType: 'lease', sourceId: a.lease.id, redaction: { fields: [field] } })).status).toBe(400);
+    }
+    // Even a stored (legacy) redaction list is sanitized at run time.
+    const job = await prisma.exportJob.create({ data: { tenantOrgId: fx.a.id, kind: 'evidence_packet', sourceType: 'lease', sourceId: a.lease.id, status: 'approved', filtersJson: { includeAudit: true }, redactionJson: { fields: ['auditEvents', 'sha256', 'legalHold', 'ssnLast4'] }, requestedBy: lawyer.id, approvedBy: fx.admins.a.id } });
+    const result = await runExportJob(job.id);
+    expect(result.status).toBe('complete');
+    const manifest = result.manifest as { redaction: { fields: string[] }; auditEvents: unknown[]; files: { sha256: string | null; legalHold: boolean }[]; subjects: Record<string, unknown>[] };
+    expect(manifest.redaction.fields).toEqual(['ssnLast4']);
+    expect(manifest.auditEvents.length).toBeGreaterThan(0);
+    expect(manifest.files.every((f) => f.sha256 && typeof f.legalHold === 'boolean')).toBe(true);
+    expect(manifest.subjects[0]).not.toHaveProperty('ssnLast4');
+    expect(manifest.subjects[0]).toHaveProperty('dateOfBirth');
   });
 
   it('running the job again is idempotent and a non-approved job refuses to run', async () => {

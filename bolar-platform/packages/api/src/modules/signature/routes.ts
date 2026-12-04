@@ -124,15 +124,23 @@ export const signatureRoutes = [
 ];
 
 // ---- DocuSign webhook (Day 57): verified by the provider, persisted once by (provider, externalId), then applied idempotently ----
-type DocuSignPayload = { envelopeId?: string; envelopeSummary?: { status?: string } };
+type DocuSignPayload = { envelopeId?: string; tenantOrgId?: string; envelopeSummary?: { status?: string; customFields?: { textCustomFields?: { name?: string; value?: string }[] } } };
 const EVENT_STATUS: Record<string, string> = { 'envelope-sent': 'sent', 'envelope-delivered': 'delivered', 'envelope-completed': 'completed', 'envelope-declined': 'declined', 'envelope-voided': 'voided' };
+
+/** Tenant the provider echoes back from the envelope metadata we sent on creation (custom field or top-level), if any. */
+function payloadTenantOrgId(payload: DocuSignPayload): string | null {
+  return payload.tenantOrgId ?? payload.envelopeSummary?.customFields?.textCustomFields?.find((f) => f.name === 'tenantOrgId')?.value ?? null;
+}
 
 export async function handleSignatureWebhook(event: WebhookEvent): Promise<'processed' | 'ignored'> {
   const payload = (event.payload ?? {}) as DocuSignPayload;
   const status = EVENT_STATUS[event.type];
   if (!payload.envelopeId || !status) return 'ignored';
-  const env = await prisma.signatureEnvelope.findUnique({ where: { provider_externalId: { provider: PROVIDER, externalId: payload.envelopeId } } });
-  if (!env) { logger.warn({ envelopeId: payload.envelopeId, type: event.type }, 'webhook for unknown envelope'); return 'ignored'; }
+  // The envelope is resolved by provider id, then cross-checked against the tenant the provider echoes back from our
+  // metadata (B-21): an event whose metadata names another org can never move this org's lease.
+  const claimedTenant = payloadTenantOrgId(payload);
+  const env = await prisma.signatureEnvelope.findFirst({ where: { provider: PROVIDER, externalId: payload.envelopeId, ...(claimedTenant ? { tenantOrgId: claimedTenant } : {}) } });
+  if (!env) { logger.warn({ envelopeId: payload.envelopeId, type: event.type, tenantMismatch: Boolean(claimedTenant) }, 'webhook for unknown envelope (or tenant metadata mismatch)'); return 'ignored'; }
   const ctx = systemContext(env.tenantOrgId, `wh_${event.externalId}`.slice(0, 128));
   const db = tenantDb(ctx);
   // Terminal statuses never regress (late or replayed events).
