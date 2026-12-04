@@ -3,13 +3,15 @@ import {
   z, idParams, subResourceParams, tenantProfilePage, tenantProfileDetail, tenantProfileSensitive, createTenantProfile, updateTenantProfile, tenantProfileQuery,
   contactMethod, createContactMethod, emergencyContact, createEmergencyContact, occupant, createOccupant, TENANT_PROFILE_FIELD_CLASSIFICATION,
 } from '@bolar/contracts';
-import { errors, toPage, decodeCursor, redactFields, isGated, classificationRank, type Classification, type Permission, type RequestContext } from '@bolar/shared';
+import { errors, toPage, redactFields, isGated, classificationRank, type Classification, type Permission, type RequestContext } from '@bolar/shared';
 import type { Prisma } from '@bolar/db';
 import { defineRoute, mount, toDto } from '../../shared/route.js';
 import { tenantDb } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
-import { clearedClassificationFor, requireAccess, requireSensitiveAccess } from '../../shared/access.js';
+import { clearedClassificationFor, requireSensitiveAccess } from '../../shared/access.js';
 import { publish } from '../../shared/events.js';
+import { idCursorArgs } from '../property/cursor.js';
+import { isStaffWriter, requireProfileAccess, visibleProfileWhere } from './access.js';
 
 const RESOURCE = 'tenant_profile';
 const FIELD_CLASS = TENANT_PROFILE_FIELD_CLASSIFICATION as Record<string, Classification>;
@@ -29,13 +31,21 @@ async function clearanceFor(ctx: RequestContext, row: { id: string; userId: stri
   return clearedClassificationFor(ctx, RESOURCE, row?.id);
 }
 
-/** Load a profile the actor may act on: own record, or scoped RBAC. Denied -> 404 (+ access.denied audit). */
+/** Load a profile the actor may act on: own record, or permission + relationship visibility (A-7). Denied -> 404 (+ access.denied audit). */
 async function loadProfile(ctx: RequestContext, id: string, permission: Permission): Promise<ProfileRow> {
   const row = await tenantDb(ctx).tenantProfile.findFirst({ where: { id }, include: DETAIL_INCLUDE });
   if (!row) throw errors.notFound();
   if (isSelf(ctx, row) && permission === 'tenant_profile:read') return row;
-  await requireAccess(ctx, permission, { type: RESOURCE, id: row.id });
+  await requireProfileAccess(ctx, row, permission);
   return row;
+}
+
+/** Fields only staff writers may change: who the profile is linked to, lifecycle status, kind and business account (A-7). */
+const STAFF_ONLY_FIELDS = ['userId', 'status', 'kind', 'businessAccountId'] as const;
+
+async function validateBusinessAccount(ctx: RequestContext, businessAccountId: string | null | undefined): Promise<void> {
+  if (!businessAccountId) return;
+  if (!(await tenantDb(ctx).businessAccount.findFirst({ where: { id: businessAccountId }, select: { id: true } }))) throw errors.validation([{ path: 'body.businessAccountId', message: 'Unknown business account' }]);
 }
 
 function serializeProfile(row: Prisma.TenantProfileGetPayload<object>, cleared: Classification) {
@@ -79,12 +89,16 @@ export const tenantProfileRoutes = [
   defineRoute({ method: 'get', path: '/tenant-profiles', operationId: 'listTenantProfiles', summary: 'List tenant profiles (confidential/restricted fields redacted to the viewer clearance)', tags: ['tenant-profile'], auth: 'session', permission: 'tenant_profile:read',
     request: { query: tenantProfileQuery }, responses: { 200: tenantProfilePage },
     handler: async ({ query, ctx }) => {
-      const c = decodeCursor<{ id: string }>(query.cursor);
+      const cursor = idCursorArgs(query.cursor);
+      const visibility = await visibleProfileWhere(ctx, 'tenant_profile:read');
       const rows = await tenantDb(ctx).tenantProfile.findMany({
-        where: { ...(query.status ? { status: query.status } : {}), ...(query.kind ? { kind: query.kind } : {}), ...(query.q ? { OR: [{ displayName: { contains: query.q, mode: 'insensitive' } }, { email: { contains: query.q, mode: 'insensitive' } }] } : {}) },
-        take: query.limit + 1, orderBy: { id: 'desc' }, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}),
+        where: { AND: [visibility, { ...(query.status ? { status: query.status } : {}), ...(query.kind ? { kind: query.kind } : {}), ...(query.q ? { OR: [{ displayName: { contains: query.q, mode: 'insensitive' } }, { email: { contains: query.q, mode: 'insensitive' } }] } : {}) }] },
+        take: query.limit + 1, orderBy: { id: 'desc' }, ...cursor,
       });
       const cleared = await clearanceFor(ctx, null);
+      // A cleared list hands out confidential contact data for every row, so it is gated and audited once per request
+      // with the wildcard resource id, like a detail read is per record (review pass 2, finding A-15).
+      if (isGated(cleared)) await requireSensitiveAccess(ctx, { resourceType: RESOURCE, resourceId: '*', classification: cleared }, 'tenant_profile:read_sensitive');
       const page = toPage(rows, query.limit);
       return { body: { ...page, items: page.items.map((r) => serializeProfile(r, isSelf(ctx, r) ? 'restricted' : cleared)) } };
     } }),
@@ -98,7 +112,11 @@ export const tenantProfileRoutes = [
         if (!u) throw errors.validation([{ path: 'body.userId', message: 'Unknown user' }]);
         if (await db.tenantProfile.findFirst({ where: { userId: body.userId }, select: { id: true } })) throw errors.conflict('This user already has a tenant profile');
       }
-      if (body.businessAccountId && !(await db.businessAccount.findFirst({ where: { id: body.businessAccountId }, select: { id: true } }))) throw errors.validation([{ path: 'body.businessAccountId', message: 'Unknown business account' }]);
+      await validateBusinessAccount(ctx, body.businessAccountId);
+      if (!isStaffWriter(ctx) && (body.userId !== undefined || body.businessAccountId !== undefined)) {
+        await audit(ctx, { action: 'access.denied', resourceType: RESOURCE, resourceId: null, outcome: 'deny', metadata: { permission: 'tenant_profile:write', reason: 'linking a login or business account needs a staff role' } });
+        throw errors.forbidden('Only staff may link a profile to a login or business account');
+      }
       const classification = body.dateOfBirth || body.ssnLast4 ? 'restricted' : 'confidential';
       const row = await db.tenantProfile.create({ data: { tenantOrgId: ctx.tenantOrgId!, ...body, dateOfBirth: body.dateOfBirth ? parseDate(body.dateOfBirth) : null, classification }, include: DETAIL_INCLUDE });
       await audit(ctx, { action: 'tenant_profile.create', resourceType: RESOURCE, resourceId: row.id, after: { displayName: row.displayName, kind: row.kind, status: row.status, classification } });
@@ -123,6 +141,11 @@ export const tenantProfileRoutes = [
     handler: async ({ params, body, ctx }) => {
       const row = await loadProfile(ctx, params.id, 'tenant_profile:write');
       const db = tenantDb(ctx);
+      if (!isStaffWriter(ctx) && STAFF_ONLY_FIELDS.some((f) => body[f] !== undefined)) {
+        await audit(ctx, { action: 'access.denied', resourceType: RESOURCE, resourceId: row.id, outcome: 'deny', metadata: { permission: 'tenant_profile:write', reason: 'status, kind, userId and businessAccountId changes need a staff role', fields: STAFF_ONLY_FIELDS.filter((f) => body[f] !== undefined) } });
+        throw errors.forbidden('Only staff may change the status, kind, linked login or business account of a profile');
+      }
+      await validateBusinessAccount(ctx, body.businessAccountId);
       if (body.userId !== undefined && body.userId !== row.userId) {
         // Linking a portal login to a profile makes that login "self" for the restricted fields (DOB, SSN last 4,
         // contact details). It is never allowed towards the caller's own account, and only logins that hold nothing
