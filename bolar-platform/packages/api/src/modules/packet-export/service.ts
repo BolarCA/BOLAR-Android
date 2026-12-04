@@ -11,16 +11,45 @@ export function sha256Hex(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-/** Drop redacted field names anywhere in the manifest (ssnLast4, dateOfBirth, ...). */
+/**
+ * Subject fields a requester may redact (B-23). Structural manifest keys (files, auditEvents, sha256, legalHold, ...)
+ * are never redactable: a packet without its audit trail or hashes would still look complete to counsel or an agency.
+ */
+export const REDACTABLE_SUBJECT_FIELDS: readonly string[] = ['ssnLast4', 'dateOfBirth', 'phone', 'email', 'displayName'];
+export function sanitizeRedactionFields(fields: readonly string[] | undefined): string[] {
+  return [...new Set((fields ?? []).filter((f) => REDACTABLE_SUBJECT_FIELDS.includes(f)))];
+}
+
+/** Drop redacted subject field names from the subject rows only. */
 export function applyRedaction<T>(value: T, fields: string[]): T {
-  if (!fields.length || value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map((v) => applyRedaction(v, fields)) as T;
+  const allowed = sanitizeRedactionFields(fields);
+  if (!allowed.length || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((v) => applyRedaction(v, allowed)) as T;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (fields.includes(k)) continue;
-    out[k] = applyRedaction(v, fields);
+    if (allowed.includes(k)) continue;
+    out[k] = v;
   }
   return out as T;
+}
+
+/** Hard caps for one packet; beyond them the manifest says so instead of silently omitting records (B-22). */
+export const EXPORT_MAX_FILES = 20_000;
+export const EXPORT_MAX_AUDIT_EVENTS = 50_000;
+const PAGE = 1000;
+
+/** Page a cursor-ordered query by id until exhausted or the cap is reached. */
+async function pageAll<T extends { id: string }>(fetch: (cursor: string | null, take: number) => Promise<T[]>, cap: number): Promise<{ rows: T[]; truncated: boolean }> {
+  const rows: T[] = [];
+  let cursor: string | null = null;
+  for (;;) {
+    const take = Math.min(PAGE, cap - rows.length + 1);
+    const batch = await fetch(cursor, take);
+    rows.push(...batch);
+    if (rows.length > cap) return { rows: rows.slice(0, cap), truncated: true };
+    if (batch.length < take) return { rows, truncated: false };
+    cursor = batch[batch.length - 1]!.id;
+  }
 }
 
 interface Owner { ownerType: string; ownerId: string }
@@ -78,23 +107,31 @@ export async function runExportJob(exportJobId: string): Promise<{ status: strin
   try {
     const filters = (job.filtersJson ?? {}) as { dateFrom?: string; dateTo?: string; categories?: string[]; includeAudit?: boolean; scope?: { documentIds?: string[] } };
     const redaction = (job.redactionJson ?? {}) as { fields?: string[]; note?: string };
-    const fields = redaction.fields ?? [];
+    const fields = sanitizeRedactionFields(redaction.fields);
     const { owners, subjectIds } = await ownersForSource(db, job.sourceType, job.sourceId);
     const dateWhere = filters.dateFrom || filters.dateTo ? { createdAt: { ...(filters.dateFrom ? { gte: new Date(filters.dateFrom) } : {}), ...(filters.dateTo ? { lte: new Date(filters.dateTo) } : {}) } } : {};
-    const docs = await db.document.findMany({
-      where: { deletedAt: null, OR: [...owners.map((o) => ({ ownerType: o.ownerType, ownerId: o.ownerId })), ...(filters.scope?.documentIds?.length ? [{ id: { in: filters.scope.documentIds } }] : [])], ...(filters.categories?.length ? { category: { in: filters.categories } } : {}), ...dateWhere },
-      include: { versions: { orderBy: { version: 'desc' }, take: 1 } }, orderBy: { id: 'asc' }, take: 1000,
-    });
+    const docWhere = { deletedAt: null, OR: [...owners.map((o) => ({ ownerType: o.ownerType, ownerId: o.ownerId })), ...(filters.scope?.documentIds?.length ? [{ id: { in: filters.scope.documentIds } }] : [])], ...(filters.categories?.length ? { category: { in: filters.categories } } : {}), ...dateWhere };
+    // Page to completion up to a hard cap and say so in the manifest when the cap was hit (B-22).
+    const { rows: docs, truncated: filesTruncated } = await pageAll(
+      (cursor, pageSize) => db.document.findMany({ where: docWhere, include: { versions: { orderBy: { version: 'desc' }, take: 1 } }, orderBy: { id: 'asc' }, take: pageSize, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}) }),
+      EXPORT_MAX_FILES,
+    );
+    const filesTotal = filesTruncated ? await db.document.count({ where: docWhere }) : docs.length;
     const files = docs.map((d) => {
       const v = d.versions[0] ?? null;
       return { documentId: d.id, versionId: v?.id ?? null, title: d.title, category: d.category, classification: d.classification, ownerType: d.ownerType, ownerId: d.ownerId, fileName: v?.fileName ?? null, sha256: v?.sha256 ?? null, storageKey: v?.storageKey ?? null, sizeBytes: v?.sizeBytes ?? null, legalHold: d.legalHold };
     });
     const auditTargets = [...owners.map((o) => ({ resourceType: o.ownerType, resourceId: o.ownerId })), ...docs.map((d) => ({ resourceType: 'document', resourceId: d.id }))];
-    const auditRows = filters.includeAudit === false ? [] : await db.auditLog.findMany({ where: { OR: auditTargets, NOT: { action: 'access.denied' }, ...dateWhere }, orderBy: { id: 'asc' }, take: 5000 });
+    const auditWhere = { OR: auditTargets, NOT: { action: 'access.denied' }, ...dateWhere };
+    const { rows: auditRows, truncated: auditTruncated } = filters.includeAudit === false
+      ? { rows: [], truncated: false }
+      : await pageAll((cursor, pageSize) => db.auditLog.findMany({ where: auditWhere, orderBy: { id: 'asc' }, take: pageSize, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}) }), EXPORT_MAX_AUDIT_EVENTS);
+    const auditEventsTotal = auditTruncated ? await db.auditLog.count({ where: auditWhere }) : auditRows.length;
     const auditEvents = auditRows.map((a) => ({ id: a.id, actorId: a.actorId, action: a.action, resourceType: a.resourceType, resourceId: a.resourceId, outcome: a.outcome, requestId: a.requestId, purpose: a.purpose, metadata: a.metadata, createdAt: a.createdAt.toISOString() }));
     const subjectRows = subjectIds.length ? await db.tenantProfile.findMany({ where: { id: { in: subjectIds } }, select: { id: true, displayName: true, email: true, phone: true, dateOfBirth: true, ssnLast4: true, status: true, kind: true, classification: true } }) : [];
-    const subjects = subjectRows.map((s) => ({ ...s, dateOfBirth: s.dateOfBirth ? s.dateOfBirth.toISOString().slice(0, 10) : null }));
-    const base = {
+    // Redaction applies to subject fields only (B-23); files, audit events and hashes are never stripped.
+    const subjects = applyRedaction(subjectRows.map((s) => ({ ...s, dateOfBirth: s.dateOfBirth ? s.dateOfBirth.toISOString().slice(0, 10) : null })), fields);
+    const manifest = {
       generatedAt: new Date().toISOString(),
       tenantOrgId,
       exportJobId: job.id,
@@ -106,9 +143,10 @@ export async function runExportJob(exportJobId: string): Promise<{ status: strin
       files,
       auditEvents,
       subjects,
-      counts: { files: files.length, auditEvents: auditEvents.length, subjects: subjects.length, owners: owners.length },
+      counts: { files: files.length, filesTotal, auditEvents: auditEvents.length, auditEventsTotal, subjects: subjects.length, owners: owners.length },
+      truncated: { files: filesTruncated, auditEvents: auditTruncated },
+      complete: !filesTruncated && !auditTruncated,
     };
-    const manifest = applyRedaction(base, fields);
     const body = Buffer.from(JSON.stringify(manifest, null, 2));
     const storageKey = `org/${tenantOrgId}/exports/${job.id}/manifest.json`;
     const put = await createStorageAdapter().putObject({ key: storageKey, body, contentType: 'application/json', metadata: { exportJobId: job.id, tenantOrgId } });

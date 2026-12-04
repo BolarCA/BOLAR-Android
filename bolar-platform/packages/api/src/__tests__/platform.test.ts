@@ -80,7 +80,8 @@ describe('platform: health summary, feature flags, support sessions, platform au
     expect((await agent.post('/support-sessions').send({ tenantOrgId: fx.a.slug, reason: 'short' })).status).toBe(400);
     const started = await agent.post('/support-sessions').send({ tenantOrgId: fx.a.slug, reason: 'Ticket #4411: customer cannot open the leases page', durationMinutes: 30 });
     expect(started.status).toBe(201);
-    expect(started.body).toMatchObject({ tenantOrgId: fx.a.id, agentUserId: supportAgent.id, active: true, approvedBy: null, org: { slug: fx.a.slug }, agent: { email: supportAgent.email } });
+    // An agent-started session waits for a platform admin (B-11): not active, no approver yet.
+    expect(started.body).toMatchObject({ tenantOrgId: fx.a.id, agentUserId: supportAgent.id, active: false, status: 'pending_approval', approvedBy: null, approvedAt: null, org: { slug: fx.a.slug }, agent: { email: supportAgent.email } });
     expect(new Date(started.body.endsAt).getTime() - new Date(started.body.startedAt).getTime()).toBe(30 * 60_000);
     const again = await agent.post('/support-sessions').send({ tenantOrgId: fx.a.id, reason: 'Ticket #4411: second attempt while active' });
     expect(again.status).toBe(409);
@@ -88,6 +89,20 @@ describe('platform: health summary, feature flags, support sessions, platform au
     // The org's own audit log shows the start; the platform org's log shows it too.
     expect(await prisma.auditLog.findFirst({ where: { tenantOrgId: fx.a.id, action: 'support.session_started', resourceId: started.body.id } })).not.toBeNull();
     expect(await prisma.auditLog.findFirst({ where: { tenantOrgId: platformOrg.id, action: 'support.session_started', resourceId: started.body.id } })).not.toBeNull();
+
+    // Approval: the agent cannot approve (no platform:admin), a platform admin can; a pending session is not "active".
+    const p = await asUser(platformAdmin);
+    expect((await agent.post(`/support-sessions/${started.body.id}/approve`)).status).toBe(403);
+    expect((await agent.get('/support-sessions?active=true')).body.items).toHaveLength(0);
+    expect((await p.get('/platform/health-summary')).body.counts.activeSupportSessions).toBe(0);
+    const approved = await p.post(`/support-sessions/${started.body.id}/approve`);
+    expect(approved.status).toBe(200);
+    expect(approved.body).toMatchObject({ active: true, status: 'active', approvedBy: platformAdmin.id });
+    expect(approved.body.approvedAt).not.toBeNull();
+    expect((await p.post(`/support-sessions/${started.body.id}/approve`)).status).toBe(409);
+    expect((await p.post('/support-sessions/does-not-exist/approve')).status).toBe(404);
+    expect(await prisma.auditLog.findFirst({ where: { tenantOrgId: fx.a.id, action: 'support.session_approved', resourceId: started.body.id, actorId: platformAdmin.id } })).not.toBeNull();
+    expect((await p.get('/platform/health-summary')).body.counts.activeSupportSessions).toBe(1);
 
     // Now cross-tenant access works and /me reports the session; the cross-tenant access itself is audited.
     const acting = await asUser(supportAgent, { 'X-Tenant-Org': fx.a.slug });
@@ -106,7 +121,6 @@ describe('platform: health summary, feature flags, support sessions, platform au
 
     // Listing: agent sees own; platform admin sees all; active filter works.
     expect((await agent.get('/support-sessions?active=true')).body.items.map((s: { id: string }) => s.id)).toEqual([started.body.id]);
-    const p = await asUser(platformAdmin);
     expect((await p.get('/support-sessions')).body.items.some((s: { id: string }) => s.id === started.body.id)).toBe(true);
 
     // Another agent cannot end it (404 + access.denied); the owner can; ending twice is an invalid transition.

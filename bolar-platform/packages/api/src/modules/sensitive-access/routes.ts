@@ -8,12 +8,13 @@ import { publish } from '../../shared/events.js';
 
 export const sensitiveAccessRoutes = [
   defineRoute({ method: 'get', path: '/sensitive-access/requests', operationId: 'listSensitiveAccessRequests', summary: 'List sensitive access requests (own, or all with approve permission)', tags: ['sensitive-access'], auth: 'session', permission: 'sensitive_access:request',
-    request: { query: paginationQuery.extend({ status: z.enum(['pending', 'approved', 'denied', 'expired', 'revoked']).optional(), mine: z.coerce.boolean().optional() }) }, responses: { 200: sensitiveAccessPage },
+    // `mine` is an explicit true/false enum: z.coerce.boolean() turned the string "false" into true (B-25).
+    request: { query: paginationQuery.extend({ status: z.enum(['pending', 'approved', 'denied', 'expired', 'revoked']).optional(), mine: z.enum(['true', 'false']).optional() }) }, responses: { 200: sensitiveAccessPage },
     handler: async ({ query, ctx }) => {
       const c = decodeCursor<{ id: string }>(query.cursor);
       const canApprove = ctx.permissions.has('sensitive_access:approve');
       const rows = await tenantDb(ctx).sensitiveAccessRequest.findMany({
-        where: { ...(query.status ? { status: query.status } : {}), ...(!canApprove || query.mine ? { actorId: ctx.actor!.userId } : {}) },
+        where: { ...(query.status ? { status: query.status } : {}), ...(!canApprove || query.mine === 'true' ? { actorId: ctx.actor!.userId } : {}) },
         take: query.limit + 1, orderBy: { id: 'desc' }, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}),
       });
       return { body: toDto(toPage(rows, query.limit)) };

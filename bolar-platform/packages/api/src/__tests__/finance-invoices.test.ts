@@ -37,7 +37,7 @@ describe('finance: invoices and rent schedules', () => {
     expect(inv.body.journalEntryIds).toHaveLength(1);
     expect(new Date(inv.body.dueDate).toISOString()).toBe(monthStart(1).toISOString());
     // journal: AR debit / rental income credit
-    const je = await prisma.journalEntry.findUniqueOrThrow({ where: { idempotencyKey: `invoice:${invId}:issue` }, include: { lines: { include: { account: true } } } });
+    const je = await prisma.journalEntry.findFirstOrThrow({ where: { tenantOrgId: fx.a.id, idempotencyKey: `invoice:${invId}:issue` }, include: { lines: { include: { account: true } } } });
     expect(je.lines.find((l) => l.account.code === '1100')?.debitCents).toBe(150000);
     expect(je.lines.find((l) => l.account.code === '4000')?.creditCents).toBe(150000);
     expect(drainMemoryQueue('domain-events').some((j) => j.data.name === 'invoice.issued')).toBe(true);

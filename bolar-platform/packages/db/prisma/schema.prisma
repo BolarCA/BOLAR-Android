@@ -132,7 +132,9 @@ model SupportSession {
   tenantOrgId   String // the org being supported
   agentUserId   String
   reason        String
+  /** Platform admin (never the agent) who approved the session; null means pending approval (B-11). */
   approvedBy    String?
+  approvedAt    DateTime?
   startedAt     DateTime  @default(now())
   endsAt        DateTime
   endedAt       DateTime?
@@ -694,8 +696,10 @@ model Payment {
   invoiceId      String
   provider       String // mock | stripe | plaid | manual
   method         String    @default("ach") // ach | card | check | cash | other
-  status         String    @default("pending") // pending | succeeded | failed | refunded | disputed | canceled
+  status         String    @default("pending") // pending | succeeded | partially_refunded | refunded | failed | disputed | canceled
   amountCents    Int
+  /** Cumulative refunded amount; status stays succeeded/partially_refunded until the whole amount is refunded (B-14). */
+  refundedCents  Int       @default(0)
   externalId     String?
   idempotencyKey String?   @unique
   failureReason  String?
@@ -733,7 +737,8 @@ model JournalEntry {
   sourceType     String // invoice | payment | adjustment | reversal | opening_balance
   sourceId       String
   memo           String?
-  idempotencyKey String?   @unique
+  /** Client- or system-chosen posting key; unique per tenant so two orgs can never collide (review pass 2, B-4). */
+  idempotencyKey String?
   reversalOfId   String?
   postedBy       String?
   postedAt       DateTime?
@@ -741,6 +746,7 @@ model JournalEntry {
 
   lines LedgerEntry[]
 
+  @@unique([tenantOrgId, idempotencyKey])
   @@index([tenantOrgId, sourceType, sourceId])
   @@index([tenantOrgId, postedAt])
 }

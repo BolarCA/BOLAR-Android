@@ -13,6 +13,30 @@ import { validateConditions } from './engine.js';
 import { loadRulesForChain, resolvePropertyJurisdiction } from './jurisdiction.js';
 import { evaluateAndPersist, persistHits, ruleCreatorId, toEvaluationDto } from './service.js';
 import { screenText } from './fair-housing.js';
+import { requireOrgWideList } from './list-scope.js';
+
+/**
+ * Route-level evaluations persist queue items only for a resource that exists in the org and that the caller may act
+ * on (B-30); anything else is evaluated as a dry run so caller-chosen facts cannot plant a `block` on a colleague's
+ * notice or lease. Returns the resource's property for jurisdiction resolution, or null when unknown.
+ */
+async function resolveEvaluationTarget(ctx: RequestContext, resourceType: string, resourceId: string): Promise<{ propertyId: string | null } | null> {
+  const db = tenantDb(ctx);
+  switch (resourceType) {
+    case 'lease': { const r = await db.lease.findFirst({ where: { id: resourceId }, select: { propertyId: true } }); return r ? { propertyId: r.propertyId } : null; }
+    case 'application': { const r = await db.application.findFirst({ where: { id: resourceId }, select: { propertyId: true } }); return r ? { propertyId: r.propertyId } : null; }
+    case 'unit': { const r = await db.unit.findFirst({ where: { id: resourceId }, select: { propertyId: true } }); return r ? { propertyId: r.propertyId } : null; }
+    case 'work_order': { const r = await db.workOrder.findFirst({ where: { id: resourceId }, select: { propertyId: true } }); return r ? { propertyId: r.propertyId } : null; }
+    case 'property': { const r = await db.property.findFirst({ where: { id: resourceId }, select: { id: true } }); return r ? { propertyId: r.id } : null; }
+    case 'notice': {
+      const r = await db.notice.findFirst({ where: { id: resourceId }, select: { leaseId: true } });
+      if (!r) return null;
+      const lease = r.leaseId ? await db.lease.findFirst({ where: { id: r.leaseId }, select: { propertyId: true } }) : null;
+      return { propertyId: lease?.propertyId ?? null };
+    }
+    default: return null;
+  }
+}
 
 /**
  * Compliance module (blueprint Days 41-45, API p29/p33, UI p51). Rules are platform-global and versioned; evaluations,
@@ -57,6 +81,8 @@ export const complianceRoutes = [
   defineRoute({ method: 'get', path: '/rules/evaluations', operationId: 'listRuleEvaluations', summary: 'Compliance review queue: rule hits with severity, due date and evidence', tags: ['compliance'], auth: 'session', permission: 'compliance:read',
     request: { query: evaluationQuery }, responses: { 200: ruleEvaluationPage },
     handler: async ({ query, ctx }) => {
+      // Queue items carry no property dimension, so the org-wide queue needs an org-scoped role (B-15).
+      await requireOrgWideList(ctx, 'compliance:read', 'rule_evaluation');
       const c = decodeCursor<{ id: string }>(query.cursor);
       const rows = await tenantDb(ctx).ruleEvaluation.findMany({
         where: {
@@ -96,7 +122,11 @@ export const complianceRoutes = [
         const condErrors = validateConditions(body.candidate.conditions);
         if (condErrors.length) throw errors.validation(condErrors.map((e) => ({ path: `body.candidate.${e.path}`, message: e.message })));
       }
-      const out = await evaluateAndPersist(ctx, { domain: body.domain, resourceType: body.resourceType, resourceId: body.resourceId, facts: body.facts, propertyId: body.propertyId, jurisdiction: body.jurisdiction, asOf: body.asOf ? new Date(body.asOf) : undefined, dryRun: body.dryRun, candidate: body.candidate });
+      const target = await resolveEvaluationTarget(ctx, body.resourceType, body.resourceId);
+      // Unknown or unresolvable resources are evaluated but never persisted (B-30); known ones need scoped access.
+      const dryRun = body.dryRun || !target;
+      if (target) await requireAccess(ctx, 'compliance:write', { type: body.resourceType, id: body.resourceId, propertyId: target.propertyId });
+      const out = await evaluateAndPersist(ctx, { domain: body.domain, resourceType: body.resourceType, resourceId: body.resourceId, facts: body.facts, propertyId: body.propertyId ?? target?.propertyId ?? undefined, jurisdiction: body.jurisdiction, asOf: body.asOf ? new Date(body.asOf) : undefined, dryRun, candidate: body.candidate });
       return { status: 201, body: out };
     } }),
   defineRoute({ method: 'get', path: '/rules/:id', operationId: 'getComplianceRule', summary: 'Get one rule version', tags: ['compliance'], auth: 'session', permission: 'compliance:read',

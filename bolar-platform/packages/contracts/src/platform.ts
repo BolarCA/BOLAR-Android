@@ -29,9 +29,12 @@ export const updateFeatureFlag = z.object({ enabled: z.boolean().optional(), rul
 export const featureFlagQuery = paginationQuery.extend({ tenantOrgId: idSchema.optional(), key: z.string().max(80).optional(), scope: z.enum(['global', 'org', 'all']).default('all') });
 export type FeatureFlagDto = z.infer<typeof featureFlag>;
 
+export const SUPPORT_SESSION_STATUSES = ['pending_approval', 'active', 'ended', 'expired'] as const;
+/** `approvedBy` is a platform admin other than the agent; a session is `active` (honoured for cross-tenant access) only once approved. */
 export const supportSession = z
   .object({
-    id: idSchema, tenantOrgId: idSchema, agentUserId: idSchema, reason: z.string(), approvedBy: idSchema.nullable(),
+    id: idSchema, tenantOrgId: idSchema, agentUserId: idSchema, reason: z.string(), approvedBy: idSchema.nullable(), approvedAt: z.string().nullable(),
+    status: z.enum(SUPPORT_SESSION_STATUSES),
     startedAt: z.string(), endsAt: z.string(), endedAt: z.string().nullable(), active: z.boolean(),
     org: z.object({ id: idSchema, slug: z.string(), name: z.string() }).nullable(),
     agent: z.object({ id: idSchema, name: z.string(), email: z.string() }).nullable(),

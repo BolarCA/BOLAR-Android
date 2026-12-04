@@ -19,6 +19,10 @@ export const adverseMachine = new StateMachine<AdverseStage, Permission>([
   { from: 'pre_adverse', to: 'waiting', allowed: (p) => p.includes('adverse_action:manage') },
   { from: 'waiting', to: 'final', allowed: (p) => p.includes('adverse_action:manage') },
   { from: ['pre_adverse', 'waiting'], to: 'disputed', allowed: (p) => p.includes('adverse_action:manage') },
+  // A dispute resolved against the applicant resumes the clock (B-9): back to waiting with a fresh waiting period when
+  // the pre-adverse notice had been sent, otherwise back to pre_adverse.
+  { from: 'disputed', to: 'waiting', allowed: (p) => p.includes('adverse_action:manage') },
+  { from: 'disputed', to: 'pre_adverse', allowed: (p) => p.includes('adverse_action:manage') },
   { from: ['pre_adverse', 'waiting', 'disputed'], to: 'withdrawn', allowed: (p) => p.includes('adverse_action:manage') },
 ]);
 

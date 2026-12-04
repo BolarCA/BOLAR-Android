@@ -9,8 +9,10 @@ export const EXPORT_STATUSES = ['requested', 'approved', 'running', 'complete', 
 export const exportFilters = z
   .object({ dateFrom: z.string().optional(), dateTo: z.string().optional(), categories: z.array(z.string()).max(20).optional(), includeAudit: z.boolean().default(true) })
   .openapi('ExportFilters');
+/** Subject fields a requester may redact; structural manifest keys (files, auditEvents, sha256, legalHold) are never redactable (B-23). */
+export const REDACTABLE_FIELDS = ['ssnLast4', 'dateOfBirth', 'phone', 'email', 'displayName'] as const;
 export const exportRedaction = z
-  .object({ fields: z.array(z.string().min(1).max(64)).max(50).default([]), note: z.string().max(1000).optional() })
+  .object({ fields: z.array(z.enum(REDACTABLE_FIELDS)).max(REDACTABLE_FIELDS.length).default([]), note: z.string().max(1000).optional() })
   .openapi('ExportRedaction');
 
 export const exportManifestFile = z
@@ -31,6 +33,9 @@ export const exportManifest = z
     auditEvents: z.array(z.record(z.string(), z.unknown())),
     subjects: z.array(z.record(z.string(), z.unknown())),
     counts: z.record(z.string(), z.number().int()),
+    /** Set when a hard cap was hit; `counts.filesTotal` / `counts.auditEventsTotal` carry the full numbers (B-22). */
+    truncated: z.object({ files: z.boolean(), auditEvents: z.boolean() }).optional(),
+    complete: z.boolean().optional(),
   })
   .openapi('ExportManifest');
 

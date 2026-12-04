@@ -6,6 +6,7 @@ import { prisma, tenantDb } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
 import { publish } from '../../shared/events.js';
 import { isHeld, syncDocumentHoldFlags } from './service.js';
+import { requireOrgWideList } from '../compliance/list-scope.js';
 
 export { isHeld } from './service.js';
 
@@ -25,13 +26,16 @@ async function validateScope(tenantOrgId: string, scope: LegalHoldScopeDto): Pro
 }
 
 export const legalHoldRoutes = [
-  defineRoute({ method: 'get', path: '/legal-holds/check', operationId: 'checkLegalHold', summary: 'Is a resource (or a parent it belongs to) under an active legal hold?', tags: ['legal-hold'], auth: 'session',
+  // Hold existence is itself sensitive (B-17): only actors who may read holds can probe a resource.
+  defineRoute({ method: 'get', path: '/legal-holds/check', operationId: 'checkLegalHold', summary: 'Is a resource (or a parent it belongs to) under an active legal hold? (legal_hold:read)', tags: ['legal-hold'], auth: 'session', permission: 'legal_hold:read',
     request: { query: legalHoldCheckQuery }, responses: { 200: legalHoldCheck },
     handler: async ({ query, ctx }) => ({ body: await isHeld(ctx.tenantOrgId!, query.resourceType, query.resourceId) }) }),
 
   defineRoute({ method: 'get', path: '/legal-holds', operationId: 'listLegalHolds', summary: 'List legal holds', tags: ['legal-hold'], auth: 'session', permission: 'legal_hold:read',
     request: { query: legalHoldQuery }, responses: { 200: legalHoldPage },
     handler: async ({ query, ctx }) => {
+      // Holds span properties, leases, cases and users: the org-wide list needs an org-scoped role (B-15).
+      await requireOrgWideList(ctx, 'legal_hold:read', 'legal_hold');
       const c = decodeCursor<{ id: string }>(query.cursor);
       const rows = await tenantDb(ctx).legalHold.findMany({
         where: { ...(query.status ? { status: query.status } : {}), ...(query.caseId ? { scopeJson: { path: ['caseIds'], array_contains: [query.caseId] } } : {}) },

@@ -87,7 +87,8 @@ export const paymentRoutes: RouteDef[] = [
       const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
       const [outstanding, collected, failed, pendingAdjustments, proof] = await Promise.all([
         prisma.invoice.findMany({ where: { tenantOrgId, status: { in: [...OUTSTANDING_STATUSES] } }, select: { totalCents: true, paidCents: true, dueDate: true, status: true } }),
-        prisma.payment.aggregate({ where: { tenantOrgId, status: { in: ['succeeded', 'refunded'] }, receivedAt: { gte: monthStart } }, _sum: { amountCents: true } }),
+        // Net of refunds (B-31): a refunded or partially refunded payment only counts for what the org kept.
+        prisma.payment.aggregate({ where: { tenantOrgId, status: { in: ['succeeded', 'partially_refunded', 'refunded'] }, receivedAt: { gte: monthStart } }, _sum: { amountCents: true, refundedCents: true } }),
         prisma.payment.count({ where: { tenantOrgId, status: 'failed', createdAt: { gte: new Date(now.getTime() - 30 * 86_400_000) } } }),
         prisma.journalEntry.count({ where: { tenantOrgId, postedAt: null } }),
         ledgerProof(ctx),
@@ -98,7 +99,7 @@ export const paymentRoutes: RouteDef[] = [
       return {
         body: {
           asOf: now.toISOString(), openArCents: sum(outstanding), openInvoices: outstanding.length, overdueCents: sum(overdue), overdueInvoices: overdue.length,
-          collectedThisMonthCents: collected._sum.amountCents ?? 0, failedPayments30d: failed, pendingAdjustments, trialBalanced: proof.balanced, unbalancedEntries: proof.unbalancedEntries, paymentsMode: getPaymentProvider().mode,
+          collectedThisMonthCents: (collected._sum.amountCents ?? 0) - (collected._sum.refundedCents ?? 0), failedPayments30d: failed, pendingAdjustments, trialBalanced: proof.balanced, unbalancedEntries: proof.unbalancedEntries, paymentsMode: getPaymentProvider().mode,
         },
       };
     } }),

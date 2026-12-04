@@ -19,6 +19,25 @@ async function assignmentDto(row: { policyId: string } & Record<string, unknown>
   return { ...toDto(row), policyKey: policy?.key };
 }
 
+/**
+ * An assignment must point at a record that exists in the caller's org (B-24): a typo would otherwise create an orphan
+ * that is proposed, approved and "disposed" with audit rows for nothing. Types without a backing table cannot be assigned.
+ */
+async function assertRetentionTarget(tenantOrgId: string, resourceType: string, resourceId: string): Promise<void> {
+  const where = { id: resourceId, tenantOrgId };
+  const select = { id: true } as const;
+  const exists =
+    resourceType === 'document' ? await prisma.document.findFirst({ where, select })
+    : resourceType === 'lease' ? await prisma.lease.findFirst({ where, select })
+    : resourceType === 'notification' ? await prisma.notification.findFirst({ where, select })
+    : resourceType === 'media' ? await prisma.mediaAsset.findFirst({ where, select })
+    : resourceType === 'screening_result' ? await prisma.screeningResult.findFirst({ where, select })
+    : resourceType === 'audit_log' ? await prisma.auditLog.findFirst({ where, select })
+    : resourceType === 'report' ? await prisma.reportRun.findFirst({ where, select })
+    : null;
+  if (!exists) throw errors.validation([{ path: 'body.resourceId', message: `No ${resourceType} with this id exists in your organization` }]);
+}
+
 export const retentionRoutes = [
   // ---- Policies ----
   defineRoute({ method: 'get', path: '/retention/policies', operationId: 'listRetentionPolicies', summary: 'Effective retention policies (platform defaults plus org overrides)', tags: ['retention'], auth: 'session', permission: 'retention:read',
@@ -63,6 +82,7 @@ export const retentionRoutes = [
       const policy = await policyByKey(ctx.tenantOrgId!, body.policyKey);
       if (!policy) throw errors.validation([{ path: 'body.policyKey', message: 'Unknown retention policy' }]);
       if (policy.resourceType !== body.resourceType) throw errors.validation([{ path: 'body.resourceType', message: `Policy ${policy.key} applies to ${policy.resourceType}` }]);
+      await assertRetentionTarget(ctx.tenantOrgId!, body.resourceType, body.resourceId);
       const anchor = body.anchorDate ? new Date(body.anchorDate) : new Date();
       const retainUntil = new Date(anchor.getTime() + policy.retainDays * DAY_MS);
       const existing = await prisma.retentionAssignment.findUnique({ where: { tenantOrgId_resourceType_resourceId: { tenantOrgId: ctx.tenantOrgId!, resourceType: body.resourceType, resourceId: body.resourceId } } });

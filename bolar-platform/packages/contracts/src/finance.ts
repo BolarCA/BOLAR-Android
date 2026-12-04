@@ -70,10 +70,13 @@ export const invoiceQuery = paginationQuery.extend({
   overdue: z.enum(['true', 'false']).optional(), q: z.string().max(60).optional(),
 });
 export const PAYMENT_METHODS = ['ach', 'card', 'check', 'cash', 'other'] as const;
-export const PAYMENT_STATUSES = ['pending', 'succeeded', 'failed', 'refunded', 'disputed', 'canceled'] as const;
+/** `partially_refunded` keeps the remainder refundable; `disputed` also parks a success that arrived after the invoice closed. */
+export const PAYMENT_STATUSES = ['pending', 'succeeded', 'partially_refunded', 'failed', 'refunded', 'disputed', 'canceled'] as const;
 export const payment = z
   .object({
     id: idSchema, invoiceId: idSchema, invoiceNumber: z.string().nullable(), provider: z.string(), method: z.enum(PAYMENT_METHODS), status: z.enum(PAYMENT_STATUSES), amountCents: z.number().int(),
+    /** Cumulative amount refunded so far (0 until the first refund). */
+    refundedCents: z.number().int(),
     /** Provider reference. Only returned to actors with bank:read; otherwise null. */
     externalId: z.string().nullable(), failureReason: z.string().nullable(), receivedAt: z.string().nullable(), createdAt: z.string(), updatedAt: z.string(),
   })

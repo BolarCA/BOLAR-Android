@@ -41,7 +41,8 @@ export const applicationDetail = application.extend({ screeningOrders: z.array(s
 export const applicationPage = pageOf(application, 'Application');
 export const applicationQuery = paginationQuery.extend({ status: z.enum(APPLICATION_STATUSES).optional(), propertyId: idSchema.optional(), applicantId: idSchema.optional() });
 export const createApplication = z.object({ propertyId: idSchema, unitId: idSchema.optional(), applicantId: idSchema }).openapi('CreateApplication');
-export const recordConsent = z.object({ consentDocumentId: z.string().max(64).optional(), provider: z.enum(['mock', 'transunion']).optional() }).openapi('RecordScreeningConsent');
+/** Consent is evidenced by a stored document owned by the applicant profile (or the application); the recorder's word alone is not enough (B-10). */
+export const recordConsent = z.object({ consentDocumentId: idSchema, provider: z.enum(['mock', 'transunion']).optional() }).openapi('RecordScreeningConsent');
 export const orderScreening = z.object({ products: z.array(z.enum(SCREENING_PRODUCTS)).min(1).default(['credit', 'criminal', 'eviction']) }).openapi('OrderScreening');
 export const decideApplication = z
   .object({ decision: z.enum(APPLICATION_DECISIONS), reasonCodes: z.array(z.enum(ADVERSE_REASON_CODES)).max(8).default([]), note: z.string().max(2000).optional() })

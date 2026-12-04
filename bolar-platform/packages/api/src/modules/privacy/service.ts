@@ -97,7 +97,12 @@ export function sha256(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-/** Execute an approved request. Deletion anonymizes; access/portability builds an export manifest. Audit is never touched. */
+/**
+ * Execute an approved request. Deletion anonymizes the tenant profiles *and* the linked portal users (the login is
+ * deactivated and pseudonymized, sessions and role assignments are revoked, relationship edges are ended; B-16);
+ * access/portability builds an export manifest. Audit is never touched. Held records are skipped and listed in the
+ * manifest; a request approved in full (not `partial`) cannot be executed while legal-hold exceptions exist (B-7).
+ */
 export async function fulfill(ctx: RequestContext, requestId: string) {
   const tenantOrgId = ctx.tenantOrgId!;
   const req = await prisma.privacyRequest.findFirst({ where: { id: requestId, tenantOrgId } });
@@ -108,24 +113,46 @@ export async function fulfill(ctx: RequestContext, requestId: string) {
   const ids = discovery.ids ?? { leaseIds: [], documentIds: [], notificationIds: [] };
   const actions: Record<string, unknown> = {};
   if (req.kind === 'deletion') {
+    const exceptions = (Array.isArray(req.exceptionsJson) ? req.exceptionsJson : []) as unknown as PrivacyException[];
+    if (req.decision === 'approved' && exceptions.some((e) => e.type === 'legal_hold')) {
+      await audit(ctx, { action: 'privacy_request.fulfill_blocked', resourceType: 'privacy_request', resourceId: req.id, outcome: 'deny', metadata: { reason: 'legal_hold exceptions on a fully approved deletion; decide partial or release the hold' } });
+      throw errors.legalHold('Deletion was approved in full but legal holds cover part of the subject data; record a partial decision or release the holds first');
+    }
+    const now = new Date();
     const anonymized: string[] = []; const skippedHeld: string[] = [];
     for (const pid of subjects.tenantProfileIds) {
       const c = await isHeld(tenantOrgId, 'tenant_profile', pid);
       if (c.held) { skippedHeld.push(pid); continue; }
-      await prisma.tenantProfile.update({ where: { id: pid }, data: { displayName: 'Deleted subject', email: null, phone: null, ssnLast4: null, dateOfBirth: null, notes: null, status: 'former' } });
+      await prisma.tenantProfile.updateMany({ where: { id: pid, tenantOrgId }, data: { displayName: 'Deleted subject', email: null, phone: null, ssnLast4: null, dateOfBirth: null, notes: null, status: 'former', userId: null } });
       await prisma.contactMethod.deleteMany({ where: { tenantOrgId, tenantProfileId: pid } });
       await prisma.emergencyContact.deleteMany({ where: { tenantOrgId, tenantProfileId: pid } });
       anonymized.push(pid);
+    }
+    const anonymizedUsers: string[] = []; const skippedHeldUsers: string[] = [];
+    for (const uid of subjects.userIds) {
+      const c = await isHeld(tenantOrgId, 'user', uid);
+      if (c.held) { skippedHeldUsers.push(uid); continue; }
+      const user = await prisma.userProfile.findFirst({ where: { id: uid, tenantOrgId }, select: { id: true, isPlatform: true } });
+      if (!user || user.isPlatform) continue;
+      // The (tenantOrgId, email) unique index needs a distinct placeholder; the id is already public to the org.
+      await prisma.userProfile.update({ where: { id: uid }, data: { email: `deleted+${uid}@anonymized.invalid`, name: 'Deleted subject', status: 'deactivated', passwordHash: null, mfaSecret: null, mfaEnabled: false } });
+      await prisma.session.updateMany({ where: { tenantOrgId, userId: uid, revokedAt: null }, data: { revokedAt: now } });
+      await prisma.roleAssignment.updateMany({ where: { tenantOrgId, userId: uid, revokedAt: null }, data: { revokedAt: now } });
+      await prisma.relationshipEdge.updateMany({ where: { tenantOrgId, subjectType: 'user', subjectId: uid, OR: [{ endsAt: null }, { endsAt: { gt: now } }] }, data: { endsAt: now } });
+      anonymizedUsers.push(uid);
     }
     const softDeleted: string[] = []; const heldDocs: string[] = [];
     for (const did of ids.documentIds) {
       const c = await isHeld(tenantOrgId, 'document', did);
       if (c.held) { heldDocs.push(did); continue; }
-      await prisma.document.updateMany({ where: { id: did, tenantOrgId, deletedAt: null }, data: { deletedAt: new Date() } });
+      await prisma.document.updateMany({ where: { id: did, tenantOrgId, deletedAt: null }, data: { deletedAt: now } });
       softDeleted.push(did);
     }
     const notifications = ids.notificationIds.length ? await prisma.notification.updateMany({ where: { tenantOrgId, id: { in: ids.notificationIds } }, data: { recipientAddress: null, variables: {} } }) : { count: 0 };
-    Object.assign(actions, { anonymizedTenantProfiles: anonymized, skippedHeldTenantProfiles: skippedHeld, softDeletedDocuments: softDeleted, heldDocuments: heldDocs, notificationsScrubbed: notifications.count, auditLogs: 'retained (append-only)' });
+    Object.assign(actions, {
+      anonymizedTenantProfiles: anonymized, skippedHeldTenantProfiles: skippedHeld, anonymizedUsers, skippedHeldUsers, softDeletedDocuments: softDeleted, heldDocuments: heldDocs,
+      notificationsScrubbed: notifications.count, leaseParties: 'retained against the anonymized profile (lease retention duty)', auditLogs: 'retained (append-only)',
+    });
   } else {
     const profiles = subjects.tenantProfileIds.length ? await prisma.tenantProfile.findMany({ where: { tenantOrgId, id: { in: subjects.tenantProfileIds } }, select: { id: true, displayName: true, email: true, phone: true, status: true, kind: true, createdAt: true } }) : [];
     const leases = ids.leaseIds.length ? await prisma.lease.findMany({ where: { tenantOrgId, id: { in: ids.leaseIds } }, select: { id: true, status: true, startDate: true, endDate: true, rentCents: true, depositCents: true } }) : [];

@@ -41,9 +41,39 @@ describe('worker job idempotency wrapper (Days 91-104)', () => {
     expect(runs).toBe(4);
   });
 
+  it('a claim that is never completed (worker crash mid-handler) expires after the in-flight TTL so the redelivery runs; a completed job stays deduplicated for the full TTL (B-12)', async () => {
+    let now = 5_000_000;
+    const store = new MemoryProcessedJobStore(() => now);
+    let runs = 0;
+    // First delivery "crashes": the handler never returns, so neither release nor complete happens.
+    expect(await store.claim('exports', 'job-crash', 60)).toBe(true);
+    const run = withIdempotency('exports', async () => { runs++; }, { store, ttlSeconds: 86_400, inFlightSeconds: 60 });
+    expect(await run({}, 'job-crash')).toBe('skipped_duplicate'); // still in flight
+    now += 61_000;
+    expect(await run({}, 'job-crash')).toBe('processed'); // redelivery after the crashed claim expired
+    expect(runs).toBe(1);
+    now += 3600_000;
+    expect(await run({}, 'job-crash')).toBe('skipped_duplicate'); // completion marker outlives the in-flight TTL
+    now += 86_400_000;
+    expect(await run({}, 'job-crash')).toBe('processed'); // and expires with the completion TTL
+    expect(runs).toBe(2);
+  });
+
+  it('redis store writes an in-flight claim with NX and a completion marker without NX', async () => {
+    const calls: string[] = [];
+    const fake = {
+      set: async (k: string, v: string, _ex: 'EX', s: number, nx?: 'NX') => { calls.push(`${nx ?? 'SET'} ${v} ${s}`); return 'OK'; },
+      del: async () => 1, quit: async () => 'OK', disconnect: () => {},
+    };
+    const store = new RedisProcessedJobStore(fake);
+    const run = withIdempotency('q', async () => {}, { store, ttlSeconds: 1000, inFlightSeconds: 30 });
+    expect(await run({}, 'j')).toBe('processed');
+    expect(calls).toEqual(['NX in_flight 30', 'SET done 1000']);
+  });
+
   it('fails open when the store errors, and logs it', async () => {
     const warnings: string[] = [];
-    const broken = { kind: 'redis' as const, claim: async () => { throw new Error('ECONNREFUSED'); }, release: async () => {} };
+    const broken = { kind: 'redis' as const, claim: async () => { throw new Error('ECONNREFUSED'); }, complete: async () => { throw new Error('ECONNREFUSED'); }, release: async () => {} };
     let runs = 0;
     const run = withIdempotency('q', async () => { runs++; }, { store: broken, logger: { info: () => {}, warn: (_o, m) => warnings.push(m) } });
     expect(await run({}, 'x')).toBe('processed');

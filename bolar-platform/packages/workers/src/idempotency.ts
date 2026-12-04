@@ -6,13 +6,18 @@
  * side effect twice. `withIdempotency` records processed (queue, jobId) pairs in a Redis set-like structure
  * (SET NX with TTL) or an in-memory map when Redis is unavailable, and skips redeliveries.
  *
- * Semantics: the marker is claimed before the handler runs (so two concurrent deliveries cannot both run); a
- * handler failure releases the marker so BullMQ's retry/backoff can run the job again.
+ * Semantics (review pass 2, B-12): the marker is claimed before the handler runs with a *short* in-flight TTL, so two
+ * concurrent deliveries cannot both run, but a worker that dies mid-handler (OOM, SIGKILL) only blocks the redelivery
+ * for `inFlightSeconds`, not for a day. Once the handler succeeds the marker is extended to the full completion TTL
+ * (at-least-once: handlers stay idempotent on their own keys). A handler failure releases the marker so BullMQ's
+ * retry/backoff can run the job again.
  */
 export interface ProcessedJobStore {
   readonly kind: 'memory' | 'redis';
-  /** Claim (queue, jobId). True when this caller claimed it; false when it was already processed/claimed. */
+  /** Claim (queue, jobId) for `ttlSeconds`. True when this caller claimed it; false when it was already processed/claimed. */
   claim(queue: string, jobId: string, ttlSeconds: number): Promise<boolean>;
+  /** Mark (queue, jobId) as completed for `ttlSeconds`, replacing the in-flight claim. */
+  complete(queue: string, jobId: string, ttlSeconds: number): Promise<void>;
   /** Release a claim after a failed run so the retry can execute. */
   release(queue: string, jobId: string): Promise<void>;
   close?(): Promise<void>;
@@ -32,17 +37,21 @@ export class MemoryProcessedJobStore implements ProcessedJobStore {
     this.map.set(k, t + ttlSeconds * 1000);
     return true;
   }
+  async complete(queue: string, jobId: string, ttlSeconds: number): Promise<void> { this.map.set(`${queue}:${jobId}`, this.now() + ttlSeconds * 1000); }
   async release(queue: string, jobId: string): Promise<void> { this.map.delete(`${queue}:${jobId}`); }
   get size(): number { return this.map.size; }
 }
 
-type RedisLike = { set(k: string, v: string, ex: 'EX', s: number, nx: 'NX'): Promise<string | null>; del(k: string): Promise<number>; quit(): Promise<unknown>; disconnect(): void };
+type RedisLike = { set(k: string, v: string, ex: 'EX', s: number, nx?: 'NX'): Promise<string | null>; del(k: string): Promise<number>; quit(): Promise<unknown>; disconnect(): void };
 
 export class RedisProcessedJobStore implements ProcessedJobStore {
   readonly kind = 'redis' as const;
   constructor(private readonly redis: RedisLike, private readonly prefix = 'bolar:jobs:processed:') {}
   async claim(queue: string, jobId: string, ttlSeconds: number): Promise<boolean> {
-    return (await this.redis.set(`${this.prefix}${queue}:${jobId}`, '1', 'EX', ttlSeconds, 'NX')) === 'OK';
+    return (await this.redis.set(`${this.prefix}${queue}:${jobId}`, 'in_flight', 'EX', ttlSeconds, 'NX')) === 'OK';
+  }
+  async complete(queue: string, jobId: string, ttlSeconds: number): Promise<void> {
+    await this.redis.set(`${this.prefix}${queue}:${jobId}`, 'done', 'EX', ttlSeconds);
   }
   async release(queue: string, jobId: string): Promise<void> { await this.redis.del(`${this.prefix}${queue}:${jobId}`); }
   async close(): Promise<void> { try { await this.redis.quit(); } catch { this.redis.disconnect(); } }
@@ -52,7 +61,10 @@ export interface IdempotencyLogger { info(obj: Record<string, unknown>, msg: str
 
 export interface WithIdempotencyOptions {
   store: ProcessedJobStore;
+  /** How long a completed job stays deduplicated (default 24 h). */
   ttlSeconds?: number;
+  /** How long an unfinished claim blocks a redelivery before the job is treated as crashed (default 10 min). */
+  inFlightSeconds?: number;
   logger?: IdempotencyLogger;
 }
 
@@ -64,11 +76,12 @@ export type JobRunResult = 'processed' | 'skipped_duplicate' | 'failed';
  */
 export function withIdempotency<T>(queue: string, handler: (data: T) => Promise<void>, opts: WithIdempotencyOptions): (data: T, jobId: string | undefined | null) => Promise<JobRunResult> {
   const ttl = opts.ttlSeconds ?? 86_400;
+  const inFlight = Math.min(opts.inFlightSeconds ?? 600, ttl);
   return async (data: T, jobId: string | undefined | null): Promise<JobRunResult> => {
     if (!jobId) { await handler(data); return 'processed'; }
     let claimed = true;
     try {
-      claimed = await opts.store.claim(queue, jobId, ttl);
+      claimed = await opts.store.claim(queue, jobId, inFlight);
     } catch (err) {
       opts.logger?.warn({ queue, jobId, err: err instanceof Error ? err.message : String(err) }, 'idempotency store unavailable; running job');
     }
@@ -78,11 +91,15 @@ export function withIdempotency<T>(queue: string, handler: (data: T) => Promise<
     }
     try {
       await handler(data);
-      return 'processed';
     } catch (err) {
       try { await opts.store.release(queue, jobId); } catch { /* best effort */ }
       throw err;
     }
+    // Completion marker: only a job whose handler finished is deduplicated for the full TTL.
+    try { await opts.store.complete(queue, jobId, ttl); } catch (err) {
+      opts.logger?.warn({ queue, jobId, err: err instanceof Error ? err.message : String(err) }, 'idempotency store unavailable; completion marker not recorded');
+    }
+    return 'processed';
   };
 }
 

@@ -65,7 +65,11 @@ describe('retention engine (Day 47): policies, assignments, sweep proposes only,
     expect((await c.post('/retention/assignments').send({ policyKey: 'does.not.exist', resourceType: 'document', resourceId: docA.id })).status).toBe(400);
     const held = await c.post('/retention/assignments').send({ policyKey: 'documents.general', resourceType: 'document', resourceId: heldDoc.id, anchorDate: anchor.toISOString() });
     heldAssignmentId = held.body.id;
-    const future = await c.post('/retention/assignments').send({ policyKey: 'documents.general', resourceType: 'document', resourceId: 'doc_future_1' });
+    // The target must exist in the org (B-24): a typo cannot create an orphan assignment, and another org's record is invisible.
+    expect((await c.post('/retention/assignments').send({ policyKey: 'documents.general', resourceType: 'document', resourceId: 'doc_future_1' })).status).toBe(400);
+    expect((await c.post('/retention/assignments').send({ policyKey: 'documents.general', resourceType: 'document', resourceId: docB.id })).status).toBe(400);
+    const futureDoc = await prisma.document.create({ data: { tenantOrgId: fx.a.id, ownerType: 'property', ownerId: fx.propA.id, title: 'Current certificate', category: 'insurance', createdBy: fx.managers.a.id } });
+    const future = await c.post('/retention/assignments').send({ policyKey: 'documents.general', resourceType: 'document', resourceId: futureDoc.id });
     expect(future.status).toBe(201);
     const list = await c.get('/retention/assignments?state=retained');
     expect(list.body.items.map((a: { id: string }) => a.id)).toEqual(expect.arrayContaining([assignmentId, heldAssignmentId, future.body.id]));
