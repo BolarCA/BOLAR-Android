@@ -7,11 +7,11 @@ import { useAuth } from '@/lib/auth';
 import { getActAsOrg, setActAsOrg } from '@/lib/api-client';
 import { portalForPath, portalsForRoles, type PortalDef } from '@/lib/nav';
 import { Button, cn } from '../ui';
-import { Denied, Skeleton } from '../ui/state-view';
+import { Denied, ErrorState, Skeleton } from '../ui/state-view';
 
 /** Shared app shell: skip link, sidebar, topbar, portal switcher, role gating (blueprint p36). */
 export function AppShell({ children }: { children: ReactNode }) {
-  const { me, status, logout } = useAuth();
+  const { me, status, error, logout, refetch } = useAuth();
   const pathname = usePathname();
   const router = useRouter();
   const [open, setOpen] = useState(false);
@@ -23,9 +23,19 @@ export function AppShell({ children }: { children: ReactNode }) {
   // Leaving "act as org" clears the stored target and reloads so every cached query is re-fetched in the home org.
   const stopActing = () => { setActAsOrg(null); qc.clear(); window.location.assign('/admin'); };
 
-  useEffect(() => { if (status === 'anonymous') router.replace(`/login?next=${encodeURIComponent(pathname)}`); }, [status, pathname, router]);
+  // A session that still owes its MFA code is sent back to the step-up; `mfa` routes would refuse it and reads must not leak past the gate.
+  useEffect(() => { if (status === 'anonymous' || status === 'mfa_required') router.replace(`/login?next=${encodeURIComponent(pathname)}`); }, [status, pathname, router]);
   useEffect(() => { setOpen(false); }, [pathname]);
 
+  if (status === 'error') {
+    return (
+      <div className="mx-auto max-w-lg p-8">
+        <ErrorState error={error} onRetry={() => void refetch()} />
+        <p className="mt-3 text-sm text-muted">Your sign-in could not be verified. Try again, or sign out and sign in with your own account.</p>
+        <Button variant="secondary" className="mt-3" onClick={() => void logout().then(() => router.replace('/login'))}>Sign out</Button>
+      </div>
+    );
+  }
   if (status !== 'authenticated' || !me) return <div className="p-8"><Skeleton kind="detail" /></div>;
   const roles = me.roles.map((r) => r.role as string);
   // Same portals the API grants (me.portals), ordered by its canonical landing order so the switcher matches the redirect.
