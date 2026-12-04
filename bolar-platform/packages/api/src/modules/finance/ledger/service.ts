@@ -106,13 +106,23 @@ export async function approveJournal(ctx: RequestContext, id: string) {
   return journalDto(posted);
 }
 
-/** Mirrored reversal of a posted entry; an entry can be reversed once and reversals cannot be reversed. */
-export async function reverseJournal(ctx: RequestContext, journalEntryId: string, reason: string) {
+/** Sources a bookkeeper may reverse by hand. Invoice and payment entries are corrected through void/refund (B-13). */
+export const MANUALLY_REVERSIBLE_SOURCES: ReadonlySet<string> = new Set(['adjustment', 'opening_balance']);
+
+/**
+ * Mirrored reversal of a posted entry; an entry can be reversed once and reversals cannot be reversed.
+ * Manual callers (the route) may only reverse adjustments and opening balances: reversing a system `invoice`/`payment`
+ * entry would detach the ledger from the invoice or payment it came from. Void/refund flows pass `allowSystemSources`.
+ */
+export async function reverseJournal(ctx: RequestContext, journalEntryId: string, reason: string, opts: { allowSystemSources?: boolean } = {}) {
   const db = tenantDb(ctx);
   const original = await db.journalEntry.findFirst({ where: { id: journalEntryId }, include: entryInclude });
   if (!original) throw errors.notFound();
   if (!original.postedAt) throw errors.conflict('Only posted entries can be reversed');
   if (original.sourceType === 'reversal') throw errors.conflict('A reversal cannot be reversed; post a new entry instead');
+  if (!opts.allowSystemSources && !MANUALLY_REVERSIBLE_SOURCES.has(original.sourceType)) {
+    throw errors.conflict(`${original.sourceType} entries are corrected through the invoice void or payment refund flow, not a manual reversal`);
+  }
   const already = await db.journalEntry.findFirst({ where: { reversalOfId: original.id }, select: { id: true } });
   if (already) throw errors.conflict('Entry has already been reversed');
   const { entry, created } = await postJournal(ctx, {

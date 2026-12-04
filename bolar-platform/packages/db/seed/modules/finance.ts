@@ -10,7 +10,7 @@ import { prisma } from '../../src/client.js';
 interface SeedLine { accountCode: string; debitCents?: number; creditCents?: number; propertyId?: string | null; memo?: string | null }
 
 async function postSeedJournal(orgId: string, input: { idempotencyKey: string; sourceType: string; sourceId: string; memo: string; lines: SeedLine[]; postedAt?: Date }): Promise<boolean> {
-  const existing = await prisma.journalEntry.findUnique({ where: { idempotencyKey: input.idempotencyKey }, select: { id: true } });
+  const existing = await prisma.journalEntry.findFirst({ where: { tenantOrgId: orgId, idempotencyKey: input.idempotencyKey }, select: { id: true } });
   if (existing) return false;
   const debit = input.lines.reduce((s, l) => s + (l.debitCents ?? 0), 0);
   const credit = input.lines.reduce((s, l) => s + (l.creditCents ?? 0), 0);

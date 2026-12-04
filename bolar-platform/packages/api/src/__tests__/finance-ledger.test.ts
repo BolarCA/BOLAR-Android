@@ -151,6 +151,18 @@ describe('finance: chart of accounts and ledger posting engine', () => {
     expect(entries.body.items[0]).toMatchObject({ accountCode: '1000', sourceType: 'reversal' });
   });
 
+  it('idempotency keys are scoped per tenant: org B may reuse a key org A already posted (B-4)', async () => {
+    const adminB = await asUser(fx.admins.b);
+    const res = await adminB.post('/journal-entries').send({ sourceType: 'opening_balance', sourceId: 'open-2026', memo: 'Opening balances (beta)', idempotencyKey: 'open-2026-key', lines: [{ accountCode: '1000', debitCents: 1200 }, { accountCode: '3000', creditCents: 1200 }] });
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({ status: 'posted', totalDebitCents: 1200 });
+    const rows = await prisma.journalEntry.findMany({ where: { idempotencyKey: 'open-2026-key' }, select: { tenantOrgId: true } });
+    expect(rows.map((r) => r.tenantOrgId).sort()).toEqual([fx.a.id, fx.b.id].sort());
+    // and the replay inside org B still returns the same entry
+    const replay = await adminB.post('/journal-entries').send({ sourceType: 'opening_balance', sourceId: 'open-2026', memo: 'Opening balances (beta)', idempotencyKey: 'open-2026-key', lines: [{ accountCode: '1000', debitCents: 1200 }, { accountCode: '3000', creditCents: 1200 }] });
+    expect(replay.body.id).toBe(res.body.id);
+  });
+
   it('a bookkeeper (finance:post only) cannot label an entry opening_balance to skip dual control: it waits for approval', async () => {
     const books = await asUser(fx.books.a);
     const gated = await books.post('/journal-entries').send({ sourceType: 'opening_balance', sourceId: 'open-gated', memo: 'Opening balances (books)', idempotencyKey: 'open-gated-key', lines: [{ accountCode: '1000', debitCents: 700 }, { accountCode: '3000', creditCents: 700 }] });

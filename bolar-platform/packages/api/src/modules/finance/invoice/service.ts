@@ -29,7 +29,7 @@ async function tenantNames(ids: (string | null)[]): Promise<Map<string, { displa
 }
 
 export function paymentDto(p: Prisma.PaymentGetPayload<object>, ctx: RequestContext, invoiceNumber: string | null = null) {
-  const base = toDto({ id: p.id, invoiceId: p.invoiceId, provider: p.provider, method: p.method, status: p.status, amountCents: p.amountCents, externalId: p.externalId, failureReason: p.failureReason, receivedAt: p.receivedAt, createdAt: p.createdAt, updatedAt: p.updatedAt });
+  const base = toDto({ id: p.id, invoiceId: p.invoiceId, provider: p.provider, method: p.method, status: p.status, amountCents: p.amountCents, refundedCents: p.refundedCents, externalId: p.externalId, failureReason: p.failureReason, receivedAt: p.receivedAt, createdAt: p.createdAt, updatedAt: p.updatedAt });
   return { ...base, invoiceNumber, externalId: canSeeBankData(ctx) ? base.externalId : null };
 }
 
@@ -57,10 +57,17 @@ export async function invoiceDetailDto(r: InvoiceRow, ctx: RequestContext) {
   };
 }
 
-/** `INV-<seq>` per org from a count-based sequence inside a transaction; the unique (org, number) index guards races. */
+/**
+ * `INV-<seq>` per org: the highest existing number plus one, computed while holding a row lock on the org inside the
+ * caller's transaction so concurrent generators serialize and a gap (hard delete, seed) never makes the sequence
+ * collide (review pass 2, B-28). The unique (org, number) index remains as the last line of defence.
+ */
 export async function nextInvoiceNumber(tx: Prisma.TransactionClient, tenantOrgId: string): Promise<string> {
-  const count = await tx.invoice.count({ where: { tenantOrgId } });
-  return `INV-${String(count).padStart(6, '0')}`;
+  await tx.$queryRaw`SELECT id FROM "TenantOrg" WHERE id = ${tenantOrgId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ max: number | bigint | null }[]>`SELECT MAX(CAST(SUBSTRING(number FROM 5) AS BIGINT)) AS max FROM "Invoice" WHERE "tenantOrgId" = ${tenantOrgId} AND number ~ '^INV-[0-9]+$'`;
+  const max = rows[0]?.max;
+  const next = max === null || max === undefined ? 0 : Number(max) + 1;
+  return `INV-${String(next).padStart(6, '0')}`;
 }
 
 async function primaryTenantProfileId(leaseId: string, tenantOrgId: string): Promise<string | null> {
@@ -126,7 +133,7 @@ export async function voidInvoice(ctx: RequestContext, inv: InvoiceRow, reason: 
   if (inv.paidCents > 0 || inv.payments.some((p) => p.status === 'succeeded' || p.status === 'pending')) throw errors.conflict('Invoices with payments cannot be voided; refund first');
   if (inv.status !== 'draft') {
     const issue = await prisma.journalEntry.findFirst({ where: { tenantOrgId: inv.tenantOrgId, idempotencyKey: `invoice:${inv.id}:issue` }, select: { id: true } });
-    if (issue) await reverseJournal(ctx, issue.id, `void ${inv.number}: ${reason}`);
+    if (issue) await reverseJournal(ctx, issue.id, `void ${inv.number}: ${reason}`, { allowSystemSources: true });
   }
   const row = await tenantDb(ctx).invoice.update({ where: { id: inv.id }, data: { status: 'void', voidedAt: new Date() }, include: invoiceInclude });
   await audit(ctx, { action: 'invoice.void', resourceType: 'invoice', resourceId: inv.id, before: { status: inv.status }, after: { status: 'void', reason } });
