@@ -27,7 +27,7 @@ export function TenantsList() {
     <>
       <PageHeader title="Tenants" description="Tenant profiles with field-level classification. Contact details are confidential; date of birth and SSN last four are restricted and need an approved purpose." actions={canWrite && <Button onClick={() => setOpen(true)}>New tenant profile</Button>} />
       <div className="mb-4 grid max-w-xl gap-3 sm:grid-cols-2">
-        <Input label="Search" placeholder="Name or email" value={q} onChange={(e) => setQ(e.target.value)} />
+        <Input label="Search" placeholder="Name" value={q} onChange={(e) => setQ(e.target.value)} hint="Matches display names; email matching requires clearance for confidential fields." />
         <Select label="Status" value={status} onChange={(e) => setStatus(e.target.value)}>
           <option value="">Any status</option>
           {TENANT_PROFILE_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}

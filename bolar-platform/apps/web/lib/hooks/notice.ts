@@ -6,7 +6,7 @@ import { usePagedList } from './iam';
 
 export type { NoticeDto, NoticeWithGuardDto };
 
-export const useNotices = (filters: { status?: string; kind?: string } = {}) => usePagedList<NoticeDto>(['notices'], '/notices', filters);
+export const useNotices = (filters: { status?: string; kind?: string } = {}, enabled = true) => usePagedList<NoticeDto>(['notices'], '/notices', filters, enabled);
 
 function invalidate(qc: ReturnType<typeof useQueryClient>) {
   void qc.invalidateQueries({ queryKey: ['notices'] });
@@ -23,7 +23,7 @@ export function useCreateNotice() {
 export function useNoticeAction() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, action, note }: { id: string; action: 'submit' | 'approve' | 'reject' | 'send' | 'cancel' | 'reopen'; note?: string }) => api<NoticeDto>(`/notices/${id}/${action}`, { method: 'POST', body: action === 'reject' ? { note } : undefined }),
+    mutationFn: ({ id, action, note }: { id: string; action: 'submit' | 'approve' | 'reject' | 'send' | 'cancel' | 'reopen'; note?: string }) => api<NoticeDto>(`/notices/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: action === 'reject' ? { note } : undefined }),
     onSuccess: () => invalidate(qc),
   });
 }

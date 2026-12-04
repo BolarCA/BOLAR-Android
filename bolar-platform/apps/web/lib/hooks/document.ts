@@ -12,7 +12,7 @@ export interface DownloadUrlDto { url: string; expiresAt: string }
 
 export type DocumentFilters = { ownerType?: string; ownerId?: string; classification?: string; category?: string; q?: string };
 
-export const useDocuments = (params: DocumentFilters = {}) => usePagedList<DocumentDto>(['documents'], '/documents', params);
+export const useDocuments = (params: DocumentFilters = {}, enabled = true) => usePagedList<DocumentDto>(['documents'], '/documents', params, enabled);
 export const useDocument = (id: string | null) => useQuery({ queryKey: ['documents', id], queryFn: () => api<DocumentDetailDto>(`/documents/${id}`), enabled: !!id });
 
 export function useDownloadUrl() {

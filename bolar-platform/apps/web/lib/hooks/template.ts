@@ -11,7 +11,7 @@ export interface RenderedTemplateDto { templateId: string; versionId: string; ve
 export interface CreateTemplateInput { key: string; channel: string; name: string; riskLevel: 'low' | 'high'; jurisdiction?: string; subject?: string; body: string; variables?: string[] }
 
 export const useTemplates = (params: { channel?: string; riskLevel?: string; scope?: string; q?: string } = {}) => usePagedList<TemplateDto>(['templates'], '/templates', params);
-export const useTemplate = (id: string | null) => useQuery({ queryKey: ['templates', id], queryFn: () => api<TemplateDetailDto>(`/templates/${id}`), enabled: !!id });
+export const useTemplate = (id: string | null) => useQuery({ queryKey: ['templates', id], queryFn: () => api<TemplateDetailDto>(`/templates/${encodeURIComponent(id!)}`), enabled: !!id });
 
 function invalidateTemplates(qc: ReturnType<typeof useQueryClient>) {
   return () => { void qc.invalidateQueries({ queryKey: ['templates'] }); };
@@ -23,18 +23,18 @@ export function useCreateTemplate() {
 }
 export function useCreateTemplateVersion() {
   const qc = useQueryClient();
-  return useMutation({ mutationFn: ({ id, ...body }: { id: string; subject?: string; body: string; variables?: string[] }) => api<TemplateDetailDto>(`/templates/${id}/versions`, { method: 'POST', body }), onSuccess: invalidateTemplates(qc) });
+  return useMutation({ mutationFn: ({ id, ...body }: { id: string; subject?: string; body: string; variables?: string[] }) => api<TemplateDetailDto>(`/templates/${encodeURIComponent(id)}/versions`, { method: 'POST', body }), onSuccess: invalidateTemplates(qc) });
 }
 export function useTemplateTransition() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ id, versionId, action, note }: { id: string; versionId: string; action: 'submit' | 'approve' | 'reject'; note?: string }) =>
-      api<TemplateDetailDto>(`/templates/${id}/versions/${versionId}/${action}`, { method: 'POST', body: action === 'submit' ? undefined : { note } }),
+      api<TemplateDetailDto>(`/templates/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}/${action}`, { method: 'POST', body: action === 'submit' ? undefined : { note } }),
     onSuccess: invalidateTemplates(qc),
   });
 }
 export function useRenderTemplate() {
-  return useMutation({ mutationFn: ({ key, variables }: { key: string; variables: Record<string, string> }) => api<RenderedTemplateDto>(`/templates/${key}/render`, { method: 'POST', body: { variables } }) });
+  return useMutation({ mutationFn: ({ key, variables }: { key: string; variables: Record<string, string> }) => api<RenderedTemplateDto>(`/templates/${encodeURIComponent(key)}/render`, { method: 'POST', body: { variables } }) });
 }
 
 /** Variables referenced by a version: declared list plus {{placeholders}} found in subject/body. */

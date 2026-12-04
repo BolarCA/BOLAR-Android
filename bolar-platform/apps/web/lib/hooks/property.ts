@@ -40,7 +40,7 @@ export const propertyKeys = {
 };
 
 export const usePortfolios = (params: { q?: string } = {}) => usePaged<PortfolioDto>([...propertyKeys.portfolios], '/portfolios', params);
-export const useProperties = (params: PropertyFilters = {}) => usePaged<PropertyDto>([...propertyKeys.properties], '/properties', params);
+export const useProperties = (params: PropertyFilters = {}, enabled = true) => usePaged<PropertyDto>([...propertyKeys.properties], '/properties', params, enabled);
 export const useProperty = (id: string) => useQuery({ queryKey: propertyKeys.property(id), queryFn: () => api<PropertyDetailDto>(`/properties/${id}`), enabled: Boolean(id) });
 export const usePropertyHierarchy = (id: string, enabled = true) => useQuery({ queryKey: propertyKeys.hierarchy(id), queryFn: () => api<PropertyHierarchyDto>(`/properties/${id}/hierarchy`), enabled: Boolean(id) && enabled });
 export const useBuildings = (propertyId: string) => usePaged<BuildingDto>([...propertyKeys.buildings(propertyId)], `/properties/${propertyId}/buildings`, {}, Boolean(propertyId));

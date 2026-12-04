@@ -7,6 +7,7 @@ import { severityTone, useEvaluations } from '@/lib/hooks/compliance';
 import { Alert, Button, Drawer, Modal, PageHeader, Select, Table, statusTone } from '@/components/ui';
 import { Pill } from './pill';
 import { StateView } from '@/components/ui/state-view';
+import { SourceLink } from './source-link';
 
 const STATUSES = ['pending_approval', 'draft', 'approved', 'sent', 'rejected', 'canceled', ''];
 
@@ -63,7 +64,7 @@ export function NoticeReviewDrawer({ notice, canApprove, onClose }: { notice: No
                   <div className="flex flex-wrap gap-1"><Pill tone={severityTone(e.severity)}>{e.severity}</Pill><Pill tone={statusTone(e.result)}>{e.result}</Pill>{e.reviewedAt && <Pill>{e.resolution}</Pill>}</div>
                   <p className="mt-1 font-medium">{e.title}</p>
                   <p className="text-xs text-muted">{(ev.matchedTerms ?? ev.conditionsMatched ?? []).join(', ')}</p>
-                  {e.sourceUrl && <a className="text-xs text-cobalt-600 underline" href={e.sourceUrl} target="_blank" rel="noreferrer">Source</a>}
+                  <SourceLink url={e.sourceUrl} label="Source" className="text-xs text-cobalt-600 underline" />
                 </li>
               ); })}
             </ul>

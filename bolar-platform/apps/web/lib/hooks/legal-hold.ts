@@ -9,7 +9,7 @@ export interface HoldCheckDto { held: boolean; holdIds: string[] }
 
 export const useLegalHolds = (params: { status?: string; caseId?: string } = {}) => usePagedList<LegalHoldDto>(['legal-holds'], '/legal-holds', params);
 export const useLegalHoldCheck = (resourceType: string | undefined, resourceId: string | undefined) =>
-  useQuery({ queryKey: ['legal-hold-check', resourceType, resourceId], queryFn: () => api<HoldCheckDto>(`/legal-holds/check?resourceType=${resourceType}&resourceId=${resourceId}`), enabled: Boolean(resourceType && resourceId) });
+  useQuery({ queryKey: ['legal-hold-check', resourceType, resourceId], queryFn: () => api<HoldCheckDto>(`/legal-holds/check?${new URLSearchParams({ resourceType: resourceType!, resourceId: resourceId! })}`), enabled: Boolean(resourceType && resourceId) });
 
 export function useCreateLegalHold() {
   const qc = useQueryClient();
@@ -21,7 +21,7 @@ export function useCreateLegalHold() {
 export function useReleaseLegalHold() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, note }: { id: string; note: string }) => api<LegalHoldDto>(`/legal-holds/${id}/release`, { method: 'POST', body: { note } }),
+    mutationFn: ({ id, note }: { id: string; note: string }) => api<LegalHoldDto>(`/legal-holds/${encodeURIComponent(id)}/release`, { method: 'POST', body: { note } }),
     onSuccess: () => { void qc.invalidateQueries({ queryKey: ['legal-holds'] }); void qc.invalidateQueries({ queryKey: ['legal-hold-check'] }); void qc.invalidateQueries({ queryKey: ['cases'] }); },
   });
 }

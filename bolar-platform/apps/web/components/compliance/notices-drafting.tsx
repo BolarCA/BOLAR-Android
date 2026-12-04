@@ -8,6 +8,7 @@ import { Alert, Button, Drawer, Input, PageHeader, Select, Table, statusTone } f
 import { Pill } from './pill';
 import { StateView } from '@/components/ui/state-view';
 import { NoticeReviewDrawer } from './notice-approvals';
+import { SourceLink } from './source-link';
 
 /** /manager/notices: draft from a template, see guard hits immediately, submit for approval, send once approved. */
 export function NoticesDrafting() {
@@ -70,7 +71,7 @@ function DraftNoticeDrawer({ open, onClose }: { open: boolean; onClose: () => vo
           <Alert tone={result.result === 'allow' ? 'success' : result.result === 'block' ? 'danger' : 'warning'} title={result.result === 'allow' ? 'Draft saved; no guard hits' : result.result === 'block' ? 'Draft saved but blocked by a compliance rule' : 'Draft saved and routed to human review'}>
             {result.guard.flagged && (
               <ul className="mt-2 list-disc pl-5" data-testid="guard-hits">
-                {result.guard.hits.map((h, i) => <li key={i}><strong>{h.term}</strong> flagged by <code>{h.ruleKey}</code> ({h.severity}) {h.sourceUrl && <a className="underline" href={h.sourceUrl} target="_blank" rel="noreferrer">source</a>}</li>)}
+                {result.guard.hits.map((h, i) => <li key={i}><strong>{h.term}</strong> flagged by <code>{h.ruleKey}</code> ({h.severity}) <SourceLink url={h.sourceUrl} className="underline" /></li>)}
               </ul>
             )}
             {result.ruleHits.filter((h) => !result.guard.hits.some((g) => g.ruleKey === h.ruleKey)).map((h) => <p key={h.ruleKey} className="mt-1"><code>{h.ruleKey}</code> → {h.action}: {h.evidence.conditionsMatched.join('; ')}</p>)}

@@ -1,6 +1,6 @@
 'use client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { API_BASE, api } from '../api-client';
+import { api } from '../api-client';
 import { usePagedList } from './iam';
 
 export interface ExportManifestDto {
@@ -18,7 +18,7 @@ export interface ExportJobDto {
 }
 
 export const useExports = (params: { status?: string; kind?: string; sourceType?: string; sourceId?: string } = {}, enabled = true) => usePagedList<ExportJobDto>(['exports'], '/exports', params, enabled);
-export const useExport = (id: string | undefined) => useQuery({ queryKey: ['exports', id], queryFn: () => api<ExportJobDto>(`/exports/${id}`), enabled: Boolean(id) });
+export const useExport = (id: string | undefined) => useQuery({ queryKey: ['exports', id], queryFn: () => api<ExportJobDto>(`/exports/${encodeURIComponent(id!)}`), enabled: Boolean(id) });
 
 export function useRequestExport() {
   const qc = useQueryClient();
@@ -30,12 +30,35 @@ export function useRequestExport() {
 export function useExportDecision() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, decision, note }: { id: string; decision: 'approve' | 'deny'; note: string }) => api<ExportJobDto>(`/exports/${id}/${decision}`, { method: 'POST', body: { note } }),
+    mutationFn: ({ id, decision, note }: { id: string; decision: 'approve' | 'deny'; note: string }) => api<ExportJobDto>(`/exports/${encodeURIComponent(id)}/${decision}`, { method: 'POST', body: { note } }),
     onSuccess: () => { void qc.invalidateQueries({ queryKey: ['exports'] }); void qc.invalidateQueries({ queryKey: ['agency-requests'] }); },
   });
 }
 
-/** Direct API link for the audit manifest of a resource (audit:read; opens as JSON). */
-export const auditManifestUrl = (resourceType: string, resourceId: string) => `${API_BASE}/audit/export?resourceType=${encodeURIComponent(resourceType)}&resourceId=${encodeURIComponent(resourceId)}`;
+export interface AuditManifestDto { count: number; sha256: string; rows: unknown[]; generatedAt: string }
+const auditManifestPath = (resourceType: string, resourceId: string) => `/audit/export?${new URLSearchParams({ resourceType, resourceId })}`;
 export const useAuditManifest = (resourceType: string | undefined, resourceId: string | undefined, enabled = false) =>
-  useQuery({ queryKey: ['audit-manifest', resourceType, resourceId], queryFn: () => api<{ count: number; sha256: string; rows: unknown[]; generatedAt: string }>(`/audit/export?resourceType=${resourceType}&resourceId=${resourceId}`), enabled: enabled && Boolean(resourceType && resourceId) });
+  useQuery({ queryKey: ['audit-manifest', resourceType, resourceId], queryFn: () => api<AuditManifestDto>(auditManifestPath(resourceType!, resourceId!)), enabled: enabled && Boolean(resourceType && resourceId) });
+
+/**
+ * The audit export route is bearer-only (`auth: 'mfa'`), so a plain link can never authenticate. Fetch it through the API
+ * client (token + act-as header) and hand the JSON to the browser as a download.
+ */
+export function useDownloadAuditManifest() {
+  return useMutation({
+    mutationFn: async ({ resourceType, resourceId }: { resourceType: string; resourceId: string }) => {
+      const manifest = await api<AuditManifestDto>(auditManifestPath(resourceType, resourceId));
+      saveJson(`audit-manifest-${resourceType}-${resourceId}.json`, manifest);
+      return manifest;
+    },
+  });
+}
+
+export function saveJson(fileName: string, value: unknown) {
+  const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = fileName; a.rel = 'noopener';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
