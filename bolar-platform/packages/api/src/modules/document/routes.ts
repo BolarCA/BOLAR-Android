@@ -1,11 +1,11 @@
 import { Router } from 'express';
 import { idParams, documentDetail, documentPage, documentQuery, createDocument, createDocumentResponse, createDocumentVersion, createDocumentVersionResponse, finalizeDocumentVersion, documentVersionParams, downloadUrl } from '@bolar/contracts';
-import { errors, toPage, decodeCursor, type Classification } from '@bolar/shared';
+import { errors, toPage, type Classification } from '@bolar/shared';
 import { defineRoute, mount, type RouteDef } from '../../shared/route.js';
 import { tenantDb } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
-import { requireAccess } from '../../shared/access.js';
-import { resolveOwner, requireOwnerAccess, isStaff } from './owner-access.js';
+import { idCursorArgs } from '../property/cursor.js';
+import { resolveOwner, requireOwnerAccess } from './owner-access.js';
 import { documentDto, versionDto, clearedDocumentClassification, decodeInline, loadDocument, requireDocumentClearance, createVersionRecord, finalizeVersion, downloadUrlFor, isUnderLegalHold, ownerVisibilityFilter, classificationsUpTo } from './service.js';
 
 /**
@@ -17,10 +17,12 @@ export const documentRoutes: RouteDef[] = [
   defineRoute({ method: 'get', path: '/documents', operationId: 'listDocuments', summary: 'List documents visible to the caller (restricted rows hidden unless cleared)', tags: ['document'], auth: 'session', permission: 'document:read',
     request: { query: documentQuery }, responses: { 200: documentPage },
     handler: async ({ query, ctx }) => {
-      const c = decodeCursor<{ id: string }>(query.cursor);
+      const cursor = idCursorArgs(query.cursor);
+      // Staff lists are scoped like staff detail reads (property/subaccount scope + edges), and an explicit owner filter
+      // is checked for everyone, so a scoped manager cannot enumerate owners outside their scope (review pass 2, A-3).
       const visibility = await ownerVisibilityFilter(ctx);
       if (visibility === null) return { body: { items: [], nextCursor: null } };
-      if (query.ownerType && query.ownerId && !isStaff(ctx)) {
+      if (query.ownerType && query.ownerId) {
         const owner = await resolveOwner(ctx.tenantOrgId!, query.ownerType, query.ownerId);
         if (!owner) return { body: { items: [], nextCursor: null } };
         await requireOwnerAccess(ctx, 'document:read', owner);
@@ -39,7 +41,7 @@ export const documentRoutes: RouteDef[] = [
           classification: query.classification ? query.classification : { in: allowed },
           ...(query.q ? { title: { contains: query.q, mode: 'insensitive' } } : {}),
         },
-        take: query.limit + 1, orderBy: { id: 'desc' }, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}),
+        take: query.limit + 1, orderBy: { id: 'desc' }, ...cursor,
       });
       const page = toPage(rows, query.limit);
       return { body: { ...page, items: page.items.map(documentDto) } };
@@ -105,9 +107,10 @@ export const documentRoutes: RouteDef[] = [
   defineRoute({ method: 'delete', path: '/documents/:id', operationId: 'deleteDocument', summary: 'Soft-delete a document (blocked under legal hold)', tags: ['document'], auth: 'mfa', permission: 'document:write',
     request: { params: idParams }, responses: { 204: null },
     handler: async ({ params, ctx }) => {
+      // loadDocument already enforced document:write on the owner (scoped RBAC for staff, relationship for others),
+      // which covers deleting a colleague's upload at a property in scope; the former second check used a ref without
+      // propertyId and wrongly answered 404 to property-scoped managers (review pass 2, finding A-25).
       const { doc } = await loadDocument(ctx, params.id, 'document:write');
-      // Deleting another user's upload needs a staff role in scope; uploaders may remove their own.
-      if (doc.createdBy !== ctx.actor!.userId) await requireAccess(ctx, 'document:write', { type: 'document', id: doc.id });
       if (await isUnderLegalHold(ctx.tenantOrgId!, doc)) {
         await audit(ctx, { action: 'document.delete', resourceType: 'document', resourceId: doc.id, outcome: 'deny', metadata: { reason: 'legal_hold' } });
         throw errors.legalHold();

@@ -11,12 +11,13 @@ import { storage, signedUrlTtlSeconds, orgPrefix, assertOrgKey, safeFileName } f
 import { virusScanner } from '../storage/scanner.js';
 import { resolveOwner, requireOwnerAccess, visibleOwnersFor, type ResolvedOwner } from './owner-access.js';
 
+/** Response DTOs never carry the tenant id or the raw storage key (review pass 2, finding A-17); downloads go through signed URLs. */
 export function documentDto(doc: Document) {
-  return { ...toDto(doc), gated: isGated(doc.classification as Classification) };
+  return { ...toDto(doc, ['tenantOrgId']), gated: isGated(doc.classification as Classification) };
 }
 
 export function versionDto(v: DocumentVersion) {
-  return toDto(v);
+  return toDto(v, ['storageKey', 'tenantOrgId']);
 }
 
 /** Highest classification the actor clears for documents: explicit permission + purpose, or an approved request. */

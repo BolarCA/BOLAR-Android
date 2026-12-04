@@ -14,12 +14,19 @@ import { hasRelationship, requireAccess, type ResourceRef } from '../../shared/a
  */
 export const STAFF_ROLES: readonly Role[] = ['platform_admin', 'org_admin', 'subaccount_admin', 'property_manager', 'bookkeeper', 'lawyer', 'compliance_officer', 'support_agent'];
 
-export const OWNER_RELATIONS: Relation[] = ['owner_of', 'manages', 'tenant_of', 'occupant_of', 'assigned_to', 'vendor_for', 'represents', 'bookkeeper_for', 'member_of'];
+/**
+ * Relations that grant access to an owner or its parent property. `vendor_for` is deliberately absent (review pass 2,
+ * finding A-9): the catalog defines it as vendor_profile -> property, and a user edge with it would otherwise open every
+ * lease, application and case document at the property to that vendor. Vendors reach work-order media via `assigned_to`.
+ */
+export const OWNER_RELATIONS: Relation[] = ['owner_of', 'manages', 'tenant_of', 'occupant_of', 'assigned_to', 'represents', 'bookkeeper_for', 'member_of'];
 
 export interface ResolvedOwner {
   type: string;
   id: string;
   propertyId: string | null;
+  /** Subaccount of the parent property, so subaccount-scoped roles cover the owner (scoped RBAC). */
+  subaccountId?: string | null;
   /** Extra user ids that count as related (work order requester, tenant profile portal user, vendor portal user). */
   relatedUserIds: string[];
 }
@@ -28,15 +35,21 @@ export function isStaff(ctx: RequestContext): boolean {
   return ctx.roles.some((r) => STAFF_ROLES.includes(r.role));
 }
 
+async function subaccountOf(tenantOrgId: string, propertyId: string | null): Promise<string | null> {
+  if (!propertyId) return null;
+  const p = await prisma.property.findFirst({ where: { id: propertyId, tenantOrgId }, select: { subaccountId: true } });
+  return p?.subaccountId ?? null;
+}
+
 /** Load the owner row inside the tenant; null when it does not exist in this org. */
 export async function resolveOwner(tenantOrgId: string, ownerType: string, ownerId: string): Promise<ResolvedOwner | null> {
-  const base = (propertyId: string | null, relatedUserIds: string[] = []): ResolvedOwner => ({ type: ownerType, id: ownerId, propertyId, relatedUserIds });
+  const base = async (propertyId: string | null, relatedUserIds: string[] = []): Promise<ResolvedOwner> => ({ type: ownerType, id: ownerId, propertyId, subaccountId: await subaccountOf(tenantOrgId, propertyId), relatedUserIds });
   switch (ownerType) {
     case 'org':
       return ownerId === tenantOrgId ? base(null) : null;
     case 'property': {
-      const row = await prisma.property.findFirst({ where: { id: ownerId, tenantOrgId }, select: { id: true, ownerUserId: true } });
-      return row ? base(row.id, row.ownerUserId ? [row.ownerUserId] : []) : null;
+      const row = await prisma.property.findFirst({ where: { id: ownerId, tenantOrgId }, select: { id: true, ownerUserId: true, subaccountId: true } });
+      return row ? { type: ownerType, id: ownerId, propertyId: row.id, subaccountId: row.subaccountId, relatedUserIds: row.ownerUserId ? [row.ownerUserId] : [] } : null;
     }
     case 'unit': {
       const row = await prisma.unit.findFirst({ where: { id: ownerId, tenantOrgId }, select: { propertyId: true } });
@@ -75,7 +88,7 @@ export async function resolveOwner(tenantOrgId: string, ownerType: string, owner
 }
 
 export function ownerRef(owner: ResolvedOwner): ResourceRef {
-  return { type: owner.type, id: owner.id, propertyId: owner.propertyId };
+  return { type: owner.type, id: owner.id, propertyId: owner.propertyId, subaccountId: owner.subaccountId ?? null };
 }
 
 /**
@@ -108,41 +121,68 @@ export async function canAccessOwner(ctx: RequestContext, permission: Permission
 export interface OwnerPair { ownerType: string; ownerId: string }
 
 /**
- * Owners a relationship-bound actor may list. Expands property relationships to the property's
- * units, leases and work orders, and lease/unit relationships to their rows, plus the actor's own
- * tenant/vendor profile and requested work orders. Returns null for staff (no restriction).
+ * Owners the actor may list.
+ *
+ * Staff (review pass 2, finding A-3): an org/platform-scoped staff role sees everything (null = no restriction). A
+ * property- or subaccount-scoped staff role sees the properties in its scope plus `manages`/`owner_of` edges, expanded
+ * to the units, leases, work orders, cases and applications at those properties, exactly what `requireOwnerAccess`
+ * would allow on detail. Relationship-bound actors (tenants, vendors, landlords, corporate admins, government) see the
+ * objects their edges name, property edges expanded the same way, plus their own tenant/vendor profile and requested or
+ * assigned work orders.
  */
 export async function visibleOwnersFor(ctx: RequestContext): Promise<OwnerPair[] | null> {
   if (!ctx.actor || !ctx.tenantOrgId) return [];
-  if (isStaff(ctx)) return null;
+  const staff = isStaff(ctx);
+  if (staff && ctx.roles.some((r) => STAFF_ROLES.includes(r.role) && (r.scopeType === 'org' || r.scopeType === 'platform'))) return null;
   const tenantOrgId = ctx.tenantOrgId;
   const userId = ctx.actor.userId;
   const now = new Date();
+  const pairs = new Map<string, OwnerPair>();
+  const add = (ownerType: string, ownerId: string) => pairs.set(`${ownerType}:${ownerId}`, { ownerType, ownerId });
+  const propertyIds = new Set<string>();
+
   const edges = await prisma.relationshipEdge.findMany({
     where: { tenantOrgId, subjectType: 'user', subjectId: userId, relation: { in: OWNER_RELATIONS }, AND: [{ OR: [{ startsAt: null }, { startsAt: { lte: now } }] }, { OR: [{ endsAt: null }, { endsAt: { gt: now } }] }] },
     select: { objectType: true, objectId: true },
   });
-  const pairs = new Map<string, OwnerPair>();
-  const add = (ownerType: string, ownerId: string) => pairs.set(`${ownerType}:${ownerId}`, { ownerType, ownerId });
-  const propertyIds = new Set<string>();
+  const portfolioIds: string[] = [];
+  const subaccountIds = new Set<string>();
   for (const e of edges) {
     add(e.objectType, e.objectId);
     if (e.objectType === 'property') propertyIds.add(e.objectId);
-    if (e.objectType === 'portfolio') {
-      const props = await prisma.property.findMany({ where: { tenantOrgId, portfolioId: e.objectId }, select: { id: true } });
-      for (const p of props) { add('property', p.id); propertyIds.add(p.id); }
+    if (e.objectType === 'portfolio') portfolioIds.push(e.objectId);
+    if (e.objectType === 'subaccount') subaccountIds.add(e.objectId);
+  }
+  if (staff) {
+    for (const r of ctx.roles) {
+      if (!STAFF_ROLES.includes(r.role) || !r.scopeId) continue;
+      if (r.scopeType === 'property') propertyIds.add(r.scopeId);
+      if (r.scopeType === 'subaccount') subaccountIds.add(r.scopeId);
     }
   }
-  const owned = await prisma.property.findMany({ where: { tenantOrgId, ownerUserId: userId }, select: { id: true } });
-  for (const p of owned) { add('property', p.id); propertyIds.add(p.id); }
+  if (portfolioIds.length || subaccountIds.size) {
+    const or: { portfolioId?: { in: string[] }; subaccountId?: { in: string[] } }[] = [];
+    if (portfolioIds.length) or.push({ portfolioId: { in: portfolioIds } });
+    if (subaccountIds.size) or.push({ subaccountId: { in: [...subaccountIds] } });
+    const props = await prisma.property.findMany({ where: { tenantOrgId, OR: or }, select: { id: true } });
+    for (const p of props) { add('property', p.id); propertyIds.add(p.id); }
+  }
+  if (!staff) {
+    const owned = await prisma.property.findMany({ where: { tenantOrgId, ownerUserId: userId }, select: { id: true } });
+    for (const p of owned) { add('property', p.id); propertyIds.add(p.id); }
+  }
   if (propertyIds.size) {
     const ids = [...propertyIds];
-    const [units, leases, wos] = await Promise.all([
+    for (const id of ids) add('property', id);
+    const [units, leases, wos, cases, applications] = await Promise.all([
       prisma.unit.findMany({ where: { tenantOrgId, propertyId: { in: ids } }, select: { id: true } }),
       prisma.lease.findMany({ where: { tenantOrgId, propertyId: { in: ids } }, select: { id: true } }),
       prisma.workOrder.findMany({ where: { tenantOrgId, propertyId: { in: ids } }, select: { id: true } }),
+      prisma.case.findMany({ where: { tenantOrgId, propertyId: { in: ids } }, select: { id: true } }),
+      prisma.application.findMany({ where: { tenantOrgId, propertyId: { in: ids } }, select: { id: true } }),
     ]);
     units.forEach((u) => add('unit', u.id)); leases.forEach((l) => add('lease', l.id)); wos.forEach((w) => add('work_order', w.id));
+    cases.forEach((c) => add('case', c.id)); applications.forEach((a) => add('application', a.id));
   }
   const [profiles, vendors, requested] = await Promise.all([
     prisma.tenantProfile.findMany({ where: { tenantOrgId, userId }, select: { id: true, parties: { select: { leaseId: true } } } }),
