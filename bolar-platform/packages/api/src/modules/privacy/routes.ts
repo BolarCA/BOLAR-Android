@@ -8,6 +8,7 @@ import { audit } from '../../shared/audit.js';
 import { publish } from '../../shared/events.js';
 import { config } from '../../config.js';
 import { SLA_DAYS, discoverSubject, fulfill, identityProvider, reviewExceptions, type DiscoveryResult } from './service.js';
+import { requireOrgWideList } from '../compliance/list-scope.js';
 
 const DAY_MS = 86_400_000;
 
@@ -77,6 +78,8 @@ export const privacyRoutes = [
   defineRoute({ method: 'get', path: '/privacy-requests', operationId: 'listPrivacyRequests', summary: 'Privacy request queue', tags: ['privacy'], auth: 'session', permission: 'privacy_request:read',
     request: { query: privacyRequestQuery }, responses: { 200: privacyRequestPage },
     handler: async ({ query, ctx }) => {
+      // Requests have no property dimension: the org-wide queue needs an org-scoped role (B-15).
+      await requireOrgWideList(ctx, 'privacy_request:read', 'privacy_request');
       const c = decodeCursor<{ id: string }>(query.cursor);
       const rows = await tenantDb(ctx).privacyRequest.findMany({ where: { ...(query.status ? { status: query.status } : {}), ...(query.kind ? { kind: query.kind } : {}) }, take: query.limit + 1, orderBy: { id: 'desc' }, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}) });
       const page = toPage(rows, query.limit);

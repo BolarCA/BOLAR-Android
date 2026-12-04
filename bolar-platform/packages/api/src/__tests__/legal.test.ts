@@ -141,6 +141,11 @@ describe('legal cases and agency requests (p34/p52): privileged access, holds, a
     const approve = await l.post(`/exports/${exportJobId}/approve`).send({ note: 'Packet reviewed; release to agency.' });
     expect(approve.status).toBe(200);
     expect(approve.body.status).toBe('complete');
+    // Only the packet produced for this request can fulfil it (B-19): an unrelated job id is refused.
+    const unrelated = await l.post('/exports').send({ kind: 'evidence_packet', sourceType: 'lease', sourceId: leaseId });
+    const mismatch = await l.post(`/agency-requests/${agencyId}/fulfill`).send({ exportJobId: unrelated.body.id, note: 'wrong packet' });
+    expect(mismatch.status).toBe(400);
+    expect((await prisma.agencyRequest.findUnique({ where: { id: agencyId } }))!.exportJobId).toBe(exportJobId);
     const done = await l.post(`/agency-requests/${agencyId}/fulfill`).send({ note: 'Delivered.' });
     expect(done.status).toBe(200);
     expect(done.body.status).toBe('fulfilled');
@@ -149,6 +154,42 @@ describe('legal cases and agency requests (p34/p52): privileged access, holds, a
     expect(mine.status).toBe(200);
     expect(mine.body.download.url).toContain('manifest.json');
     expect(mine.body.manifestJson.subjects.every((s: Record<string, unknown>) => !('ssnLast4' in s))).toBe(true);
+  });
+
+  it('reassigning the lead lawyer ends the previous lead\'s represents edge (B-20)', async () => {
+    const l = await asUser(lead);
+    const created = await l.post('/cases').send({ title: 'Lead handover', kind: 'dispute', leaseId, leadLawyerId: otherLawyer.id });
+    expect(created.status).toBe(201);
+    const o = await asUser(otherLawyer);
+    expect((await o.get(`/cases/${created.body.id}`)).status).toBe(200);
+    const thirdLawyer = await createUser(fx.a, 'lawyer', 'third@alpha.test');
+    const reassigned = await l.patch(`/cases/${created.body.id}`).send({ leadLawyerId: thirdLawyer.id, note: 'Matter transferred.' });
+    expect(reassigned.status).toBe(200);
+    expect(reassigned.body.leadLawyerId).toBe(thirdLawyer.id);
+    const oldEdge = await prisma.relationshipEdge.findFirst({ where: { tenantOrgId: fx.a.id, subjectId: otherLawyer.id, relation: 'represents', objectType: 'case', objectId: created.body.id } });
+    expect(oldEdge!.endsAt).not.toBeNull();
+    expect((await o.get(`/cases/${created.body.id}`)).status).toBe(404);
+    expect((await o.get('/cases')).body.items.map((c: { id: string }) => c.id)).not.toContain(created.body.id);
+    expect((await (await asUser(thirdLawyer)).get(`/cases/${created.body.id}`)).status).toBe(200);
+    // the creator keeps access through createdBy
+    expect((await l.get(`/cases/${created.body.id}`)).status).toBe(200);
+  });
+
+  it('list routes apply scoped roles: a case-scoped lawyer lists only their case and their own agency requests (B-15)', async () => {
+    const l = await asUser(lead);
+    const publicCase = await l.post('/cases').send({ title: 'Public compliance matter', kind: 'compliance', privileged: false });
+    expect(publicCase.status).toBe(201);
+    const scopedLawyer = await createUser(fx.a, 'lawyer', 'scoped@alpha.test', { scopeType: 'case', scopeId: caseId });
+    const s = await asUser(scopedLawyer);
+    const mine = await s.get('/cases');
+    expect(mine.status).toBe(200);
+    expect(mine.body.items.map((c: { id: string }) => c.id)).toEqual([caseId]);
+    expect((await s.get(`/cases/${publicCase.body.id}`)).status).toBe(404);
+    // org-scoped counsel still sees the non-privileged case
+    expect((await (await asUser(otherLawyer)).get('/cases')).body.items.map((c: { id: string }) => c.id)).toContain(publicCase.body.id);
+    // agency requests: counsel-wide visibility needs an org-scoped role
+    expect((await s.get('/agency-requests')).body.items).toHaveLength(0);
+    expect((await s.get(`/agency-requests/${agencyId}`)).status).toBe(404);
   });
 
   it('tenant isolation: org B sees none of org A cases or requests', async () => {

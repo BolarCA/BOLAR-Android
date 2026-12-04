@@ -13,6 +13,7 @@ import { requireAccess, requireSensitiveAccess } from '../../shared/access.js';
 import { config } from '../../config.js';
 import { evaluateAndPersist } from '../compliance/service.js';
 import { RULE_KEYS } from '../compliance/starter-rules.js';
+import { propertyIdWhere, propertyListScope } from '../compliance/list-scope.js';
 import { createNoticeDraft } from '../notice/service.js';
 import { addBusinessDays, adverseMachine, applicationMachine, businessDaysBetween, WAITING_BUSINESS_DAYS, type AdverseStage, type ApplicationStatus } from './state.js';
 
@@ -76,7 +77,9 @@ export const screeningRoutes = [
     handler: async ({ query, ctx }) => {
       const c = decodeCursor<{ id: string }>(query.cursor);
       const { cursor: _c, limit, ...filters } = query;
-      const rows = await tenantDb(ctx).application.findMany({ where: filters, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit + 1, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}) });
+      // Scoped roles narrow the list to their properties (B-15); the detail route already 404s the rest.
+      const scope = await propertyListScope(ctx, 'application:read', [...RELATIONS]);
+      const rows = await tenantDb(ctx).application.findMany({ where: { AND: [filters, propertyIdWhere(scope)] }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit + 1, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}) });
       const page = toPage(rows, limit);
       return { body: { ...page, items: await decorate(ctx, page.items) } };
     } }),
@@ -125,12 +128,19 @@ export const screeningRoutes = [
       const row = await loadApplication(ctx, params.id, 'application:write');
       if (!['submitted', 'screening', 'review'].includes(row.status)) throw errors.conflict(`Consent can be recorded only after submission (status is ${row.status})`);
       const db = tenantDb(ctx);
+      // Consent is evidenced by a stored document owned by the applicant profile or by this application (B-10): the
+      // staff member recording it is never the only gate, and the provider always receives a real document reference.
+      const consentDoc = await db.document.findFirst({
+        where: { id: body.consentDocumentId, deletedAt: null, OR: [{ ownerType: 'tenant_profile', ownerId: row.applicantId }, { ownerType: 'application', ownerId: row.id }] },
+        select: { id: true, ownerType: true, category: true },
+      });
+      if (!consentDoc) throw errors.validation([{ path: 'body.consentDocumentId', message: 'Consent document must be an existing document owned by the applicant profile or by this application' }]);
       const pending = await db.screeningOrder.findFirst({ where: { applicationId: row.id, status: 'pending_consent' }, orderBy: { createdAt: 'desc' } });
       const provider = body.provider ?? (config().TRANSUNION_MODE === 'mock' ? 'mock' : 'transunion');
       const order = pending
-        ? await db.screeningOrder.update({ where: { id: pending.id }, data: { consentAt: new Date(), consentDocId: body.consentDocumentId ?? null } })
-        : await db.screeningOrder.create({ data: { tenantOrgId: ctx.tenantOrgId!, applicationId: row.id, provider, status: 'pending_consent', consentAt: new Date(), consentDocId: body.consentDocumentId ?? null } });
-      await audit(ctx, { action: 'screening.consent', resourceType: 'screening_order', resourceId: order.id, after: { applicationId: row.id, consentDocId: order.consentDocId } });
+        ? await db.screeningOrder.update({ where: { id: pending.id }, data: { consentAt: new Date(), consentDocId: consentDoc.id } })
+        : await db.screeningOrder.create({ data: { tenantOrgId: ctx.tenantOrgId!, applicationId: row.id, provider, status: 'pending_consent', consentAt: new Date(), consentDocId: consentDoc.id } });
+      await audit(ctx, { action: 'screening.consent', resourceType: 'screening_order', resourceId: order.id, after: { applicationId: row.id, consentDocId: order.consentDocId, consentDocumentOwner: consentDoc.ownerType, consentDocumentCategory: consentDoc.category, recordedBy: ctx.actor!.userId } });
       return { status: 201, body: orderDto(order) };
     } }),
   defineRoute({ method: 'post', path: '/applications/:id/screening-orders', operationId: 'orderScreening', summary: 'Place a screening order; blocked (409) by rule when consent is missing', tags: ['screening'], auth: 'mfa', permission: 'screening:order',
@@ -219,8 +229,9 @@ export const screeningRoutes = [
       if (body.decision !== 'approved') {
         const latestResult = await db.screeningResult.findFirst({ where: { order: { applicationId: row.id } }, orderBy: { receivedAt: 'desc' } });
         const summary = (latestResult?.summaryJson ?? {}) as { providerContact?: string };
-        const now = new Date();
-        const aa = await db.adverseAction.create({ data: { tenantOrgId: ctx.tenantOrgId!, applicationId: row.id, stage: 'pre_adverse', reasonCodes: body.reasonCodes, waitingPeriodEndsAt: addBusinessDays(now, WAITING_BUSINESS_DAYS), approvedBy: ctx.actor!.userId } });
+        // The waiting period is anchored at the moment the pre-adverse notice is *sent*, not at the decision (B-9), so
+        // waitingPeriodEndsAt stays null until the action advances to `waiting`.
+        const aa = await db.adverseAction.create({ data: { tenantOrgId: ctx.tenantOrgId!, applicationId: row.id, stage: 'pre_adverse', reasonCodes: body.reasonCodes, waitingPeriodEndsAt: null, approvedBy: ctx.actor!.userId } });
         const notice = await createNoticeDraft(ctx, { kind: 'adverse_action', templateKey: 'notice.pre_adverse', recipientId: row.applicantId, propertyId: row.propertyId, variables: { providerName: 'TransUnion Rental Screening', providerContact: summary.providerContact ?? 'see enclosed summary of rights', waitingDays: WAITING_BUSINESS_DAYS, adverseActionId: aa.id, applicationId: row.id, decision: body.decision }, facts: { kind: 'adverse_action' } });
         const linked = await db.adverseAction.update({ where: { id: aa.id }, data: { noticeId: notice.id } });
         await audit(ctx, { action: 'adverse_action.create', resourceType: 'adverse_action', resourceId: aa.id, after: { applicationId: row.id, stage: 'pre_adverse', reasonCodes: body.reasonCodes, noticeId: notice.id, waitingPeriodEndsAt: linked.waitingPeriodEndsAt }, metadata: { note: body.note ?? null } });
@@ -235,7 +246,8 @@ export const screeningRoutes = [
     handler: async ({ query, ctx }) => {
       const c = decodeCursor<{ id: string }>(query.cursor);
       const { cursor: _c, limit, ...filters } = query;
-      const rows = await tenantDb(ctx).adverseAction.findMany({ where: filters, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit + 1, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}) });
+      const scope = await propertyListScope(ctx, 'application:read', [...RELATIONS]);
+      const rows = await tenantDb(ctx).adverseAction.findMany({ where: { AND: [filters, scope.all ? {} : { application: { propertyId: { in: scope.propertyIds } } }] }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit + 1, ...(c ? { cursor: { id: c.id }, skip: 1 } : {}) });
       const page = toPage(rows, limit);
       return { body: { ...page, items: page.items.map(adverseDto) } };
     } }),
@@ -259,16 +271,19 @@ export const screeningRoutes = [
       const stage = row.stage as AdverseStage;
       const now = new Date();
       if (stage === 'pre_adverse') {
-        const notice = row.noticeId ? await db.notice.findFirst({ where: { id: row.noticeId }, select: { status: true } }) : null;
+        const notice = row.noticeId ? await db.notice.findFirst({ where: { id: row.noticeId }, select: { status: true, sentAt: true } }) : null;
         if (!notice || notice.status !== 'sent') throw errors.conflict('The pre-adverse notice must be approved and sent before the waiting period starts');
         adverseMachine.assertTransition(stage, 'waiting', [...ctx.permissions] as Permission[]);
-        const updated = await db.adverseAction.update({ where: { id: row.id }, data: { stage: 'waiting', waitingPeriodEndsAt: row.waitingPeriodEndsAt ?? addBusinessDays(now, WAITING_BUSINESS_DAYS) } });
-        await audit(ctx, { action: 'adverse_action.waiting', resourceType: 'adverse_action', resourceId: row.id, before: { stage }, after: { stage: 'waiting', waitingPeriodEndsAt: updated.waitingPeriodEndsAt } });
+        // The clock starts when the notice went out (B-9): five business days from `sentAt`, never from the decision.
+        const anchor = notice.sentAt ?? now;
+        const updated = await db.adverseAction.update({ where: { id: row.id }, data: { stage: 'waiting', waitingPeriodEndsAt: addBusinessDays(anchor, WAITING_BUSINESS_DAYS) } });
+        await audit(ctx, { action: 'adverse_action.waiting', resourceType: 'adverse_action', resourceId: row.id, before: { stage }, after: { stage: 'waiting', noticeSentAt: anchor, waitingPeriodEndsAt: updated.waitingPeriodEndsAt } });
         return { status: 200, body: adverseDto(updated) };
       }
       if (stage === 'waiting') {
-        const daysSincePreAdverse = businessDaysBetween(row.createdAt, now);
-        const endsAt = row.waitingPeriodEndsAt ?? addBusinessDays(row.createdAt, WAITING_BUSINESS_DAYS);
+        const endsAt = row.waitingPeriodEndsAt ?? addBusinessDays(row.updatedAt, WAITING_BUSINESS_DAYS);
+        // Business days elapsed on the *current* clock (a resumed dispute restarts it), derived from its end date.
+        const daysSincePreAdverse = Math.max(0, WAITING_BUSINESS_DAYS - businessDaysBetween(now, endsAt));
         if (now.getTime() < endsAt.getTime()) {
           // The adverse action rests on a consented report: carry the consent fact so only the waiting-period rule can fire.
           const consented = await db.screeningOrder.findFirst({ where: { applicationId: row.applicationId, consentAt: { not: null } }, orderBy: { consentAt: 'desc' }, select: { consentAt: true } });
@@ -299,6 +314,23 @@ export const screeningRoutes = [
       adverseMachine.assertTransition(row.stage as AdverseStage, 'disputed', [...ctx.permissions] as Permission[]);
       const updated = await db.adverseAction.update({ where: { id: row.id }, data: { stage: 'disputed', disputeOpenedAt: new Date() } });
       await audit(ctx, { action: 'adverse_action.disputed', resourceType: 'adverse_action', resourceId: row.id, before: { stage: row.stage }, after: { stage: 'disputed' } });
+      return { status: 200, body: adverseDto(updated) };
+    } }),
+  defineRoute({ method: 'post', path: '/adverse-actions/:id/resume', operationId: 'resumeAdverseAction', summary: 'Resolve a dispute against the applicant: back to waiting with a fresh waiting period (or to pre_adverse when the notice was never sent)', tags: ['screening'], auth: 'mfa', permission: 'adverse_action:manage',
+    request: { params: idParams }, responses: { 200: adverseAction },
+    handler: async ({ params, ctx }) => {
+      const db = tenantDb(ctx);
+      const row = await db.adverseAction.findFirst({ where: { id: params.id } });
+      if (!row) throw errors.notFound();
+      await loadApplication(ctx, row.applicationId, 'adverse_action:manage');
+      if (row.stage !== 'disputed') throw errors.invalidTransition(row.stage, 'waiting');
+      const notice = row.noticeId ? await db.notice.findFirst({ where: { id: row.noticeId }, select: { status: true } }) : null;
+      const to: AdverseStage = notice?.status === 'sent' ? 'waiting' : 'pre_adverse';
+      adverseMachine.assertTransition('disputed', to, [...ctx.permissions] as Permission[]);
+      const now = new Date();
+      // The clock restarts after a dispute (B-9): the applicant gets the full waiting period again before a final notice.
+      const updated = await db.adverseAction.update({ where: { id: row.id }, data: { stage: to, waitingPeriodEndsAt: to === 'waiting' ? addBusinessDays(now, WAITING_BUSINESS_DAYS) : null } });
+      await audit(ctx, { action: 'adverse_action.resumed', resourceType: 'adverse_action', resourceId: row.id, before: { stage: row.stage, disputeOpenedAt: row.disputeOpenedAt }, after: { stage: to, waitingPeriodEndsAt: updated.waitingPeriodEndsAt } });
       return { status: 200, body: adverseDto(updated) };
     } }),
   defineRoute({ method: 'post', path: '/adverse-actions/:id/withdraw', operationId: 'withdrawAdverseAction', summary: 'Withdraw an adverse action (e.g. dispute resolved in the applicant favour); application returns to review', tags: ['screening'], auth: 'mfa', permission: 'adverse_action:manage',

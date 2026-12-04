@@ -8,19 +8,26 @@ import { errors, toPage, decodeCursor, type RequestContext } from '@bolar/shared
 import { defineRoute, mount, toDto } from '../../shared/route.js';
 import { prisma, tenantDb } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
-import { hasRelationship, rolesCovering } from '../../shared/access.js';
+import { hasRelationship, hasScopedPermission, rolesCovering } from '../../shared/access.js';
 import { publish } from '../../shared/events.js';
 import { syncDocumentHoldFlags } from '../legal-hold/service.js';
+import { hasOrgWideRole, propertyListScope } from '../compliance/list-scope.js';
 
 const DAY_MS = 86_400_000;
 type CaseRow = { id: string; privileged: boolean; leadLawyerId: string | null; createdBy: string; leaseId: string | null; propertyId: string | null; tenantProfileId: string | null };
 
-/** Ids of cases the actor may see beyond non-privileged ones: lead, creator, represents-edge or case-scoped role. */
+/**
+ * Cases the actor may list: their own (lead, creator, represents edge, case-scoped role) plus, for an org-scoped role,
+ * every non-privileged case; a property-scoped role only adds the non-privileged cases of its properties (B-15).
+ */
 async function visibleCaseFilter(ctx: RequestContext) {
   const userId = ctx.actor!.userId;
   const edges = await prisma.relationshipEdge.findMany({ where: { tenantOrgId: ctx.tenantOrgId!, subjectType: 'user', subjectId: userId, relation: 'represents', objectType: 'case', OR: [{ endsAt: null }, { endsAt: { gt: new Date() } }] }, select: { objectId: true } });
   const scoped = ctx.roles.filter((r) => r.scopeType === 'case' && r.scopeId).map((r) => r.scopeId!);
-  return { OR: [{ privileged: false }, { leadLawyerId: userId }, { createdBy: userId }, { id: { in: [...edges.map((e) => e.objectId), ...scoped] } }] };
+  const own = [{ leadLawyerId: userId }, { createdBy: userId }, { id: { in: [...edges.map((e) => e.objectId), ...scoped] } }];
+  if (hasOrgWideRole(ctx, 'case:read')) return { OR: [{ privileged: false }, ...own] };
+  const scope = await propertyListScope(ctx, 'case:read');
+  return { OR: [...own, ...(!scope.all && scope.propertyIds.length ? [{ privileged: false, propertyId: { in: scope.propertyIds } }] : [])] };
 }
 
 /**
@@ -35,7 +42,10 @@ export async function loadCase(ctx: RequestContext, id: string, permission: 'cas
   const direct = row.leadLawyerId === userId || row.createdBy === userId;
   const scopedRole = rolesCovering(ctx.roles, ref).some((r) => r.scopeType === 'case');
   const represents = direct || scopedRole ? true : await hasRelationship(ctx, ['represents'], ref);
-  const allowed = ctx.permissions.has(permission) && (!row.privileged || direct || scopedRole || represents);
+  // Non-privileged cases are open to any role whose scope covers them (org-wide, or the case's property); privileged
+  // ones additionally need the lead/creator/represents relationship or a case-scoped role (B-15 keeps list and detail aligned).
+  const roleCovers = hasScopedPermission(ctx, permission, ref);
+  const allowed = ctx.permissions.has(permission) && (direct || scopedRole || represents || (!row.privileged && roleCovers));
   if (!allowed) {
     await audit(ctx, { action: 'access.denied', resourceType: 'case', resourceId: row.id, outcome: 'deny', metadata: { permission, reason: row.privileged ? 'privileged case: no represents relationship or lead assignment' : 'missing permission' } });
     throw errors.notFound();
@@ -53,7 +63,8 @@ async function ensureRepresents(ctx: RequestContext, lawyerId: string, caseId: s
   if (!dup) await prisma.relationshipEdge.create({ data: { tenantOrgId: ctx.tenantOrgId!, subjectType: 'user', subjectId: lawyerId, relation: 'represents', objectType: 'case', objectId: caseId, grantedBy: ctx.actor!.userId } });
 }
 
-const isCounsel = (ctx: RequestContext) => ctx.permissions.has('agency_request:approve');
+/** Counsel sees every agency request only through an org-scoped role; a case-scoped lawyer sees their own (B-15). */
+const isCounsel = (ctx: RequestContext) => ctx.permissions.has('agency_request:approve') && hasOrgWideRole(ctx, 'agency_request:approve');
 
 export const legalRoutes = [
   // ---- Cases (p52 legal case workspace) ----
@@ -101,8 +112,17 @@ export const legalRoutes = [
       const deadlines = body.deadlines?.map((d) => ({ id: d.id ?? randomUUID(), title: d.title, dueAt: d.dueAt, done: d.done ?? false }));
       const { note: _note, deadlines: _d, ...rest } = body;
       const updated = await tenantDb(ctx).case.update({ where: { id: row.id }, data: { ...rest, ...(deadlines ? { deadlines } : {}) } });
-      if (body.leadLawyerId) await ensureRepresents(ctx, body.leadLawyerId, row.id);
-      await audit(ctx, { action: body.status && body.status !== row.status ? 'case.transitioned' : 'case.updated', resourceType: 'case', resourceId: row.id, before: { status: row.status, leadLawyerId: row.leadLawyerId }, after: { ...rest, deadlines: deadlines?.length }, metadata: { note: body.note } });
+      let previousLeadEdgesEnded = 0;
+      if (body.leadLawyerId) {
+        await ensureRepresents(ctx, body.leadLawyerId, row.id);
+        // Reassigning the lead ends the previous lead's `represents` edge so they stop seeing privileged material (B-20).
+        if (row.leadLawyerId && row.leadLawyerId !== body.leadLawyerId) {
+          const now = new Date();
+          const ended = await prisma.relationshipEdge.updateMany({ where: { tenantOrgId: ctx.tenantOrgId!, subjectType: 'user', subjectId: row.leadLawyerId, relation: 'represents', objectType: 'case', objectId: row.id, OR: [{ endsAt: null }, { endsAt: { gt: now } }] }, data: { endsAt: now } });
+          previousLeadEdgesEnded = ended.count;
+        }
+      }
+      await audit(ctx, { action: body.status && body.status !== row.status ? 'case.transitioned' : 'case.updated', resourceType: 'case', resourceId: row.id, before: { status: row.status, leadLawyerId: row.leadLawyerId }, after: { ...rest, deadlines: deadlines?.length, previousLeadEdgesEnded }, metadata: { note: body.note } });
       return { status: 200, body: await caseDto(ctx, updated) };
     } }),
   defineRoute({ method: 'post', path: '/cases/:id/deadlines', operationId: 'addCaseDeadline', summary: 'Add a deadline/task to a case', tags: ['legal'], auth: 'mfa', permission: 'case:write',
@@ -207,6 +227,8 @@ export const legalRoutes = [
       if (!exportJobId) throw errors.conflict('No export job linked to this request');
       const job = await db.exportJob.findFirst({ where: { id: exportJobId } });
       if (!job) throw errors.validation([{ path: 'body.exportJobId', message: 'Unknown export job' }]);
+      // Only the packet produced for this request can fulfil it (B-19): the audit row records what was handed over.
+      if (job.sourceType !== 'agency_request' || job.sourceId !== row.id) throw errors.validation([{ path: 'body.exportJobId', message: 'Export job was not created for this agency request' }]);
       if (job.status !== 'complete') throw errors.conflict(`Export job is ${job.status}; it must be complete before fulfilment`);
       const updated = await db.agencyRequest.update({ where: { id: row.id }, data: { status: 'fulfilled', exportJobId } });
       await audit(ctx, { action: 'agency_request.fulfilled', resourceType: 'agency_request', resourceId: row.id, after: { exportJobId, manifestSha256: job.manifestSha256 }, metadata: { note: body.note } });

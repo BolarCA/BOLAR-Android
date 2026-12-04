@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll } from 'vitest';
-import { twoTenantFixture, createUser, createProperty, createOrg } from '@bolar/testing';
+import { twoTenantFixture, createUser, createProperty, createOrg, createUnit } from '@bolar/testing';
 import { prisma } from '@bolar/db';
 import { asUser } from './helpers.js';
 import { evaluate, validateConditions, matchTerms } from '../modules/compliance/engine.js';
@@ -108,6 +108,7 @@ describe('compliance API (Days 41-45): catalog, evaluate, queue, overrides, guar
   let officerB: Awaited<ReturnType<typeof createUser>>;
   let lawyerA: Awaited<ReturnType<typeof createUser>>;
   let caProp: Awaited<ReturnType<typeof createProperty>>;
+  let leaseCA: { id: string }; let leaseCA2: { id: string }; let leaseTX: { id: string };
   beforeAll(async () => {
     fx = await twoTenantFixture();
     await ensureStarterRules(fx.admins.a.id);
@@ -116,6 +117,11 @@ describe('compliance API (Days 41-45): catalog, evaluate, queue, overrides, guar
     lawyerA = await createUser(fx.a, 'lawyer');
     caProp = await createProperty(fx.a, { name: 'Sunset Bungalows', city: 'Los Angeles', state: 'CA' });
     await prisma.property.update({ where: { id: caProp.id }, data: { county: 'Los Angeles' } });
+    // Route-level evaluations only persist for resources that exist in the org (B-30), so the fixtures are real leases.
+    const mkLease = async (propertyId: string, unitNumber: string) => prisma.lease.create({ data: { tenantOrgId: fx.a.id, propertyId, unitId: (await createUnit(fx.a, propertyId, unitNumber)).id, status: 'draft', startDate: new Date('2026-01-01'), endDate: new Date('2026-12-31'), rentCents: 180000, depositCents: 360000, createdBy: fx.managers.a.id } });
+    leaseCA = await mkLease(caProp.id, 'CA-1');
+    leaseCA2 = await mkLease(caProp.id, 'CA-2');
+    leaseTX = await mkLease(fx.propA.id, 'TX-1');
   });
 
   it('lists the platform catalog with filters; vendor is denied', async () => {
@@ -132,17 +138,27 @@ describe('compliance API (Days 41-45): catalog, evaluate, queue, overrides, guar
 
   it('evaluate for a CA property persists a deposit block in the queue; TX property does not hit the CA rule', async () => {
     const m = await asUser(fx.managers.a);
-    const res = await m.post('/rules/evaluate').send({ domain: 'deposit', resourceType: 'lease', resourceId: 'lease_fixture_1', facts: { rentCents: 180000, depositCents: 360000 }, propertyId: caProp.id });
+    const res = await m.post('/rules/evaluate').send({ domain: 'deposit', resourceType: 'lease', resourceId: leaseCA.id, facts: { rentCents: 180000, depositCents: 360000 }, propertyId: caProp.id });
     expect(res.status).toBe(201);
     expect(res.body.result).toBe('block');
     expect(res.body.jurisdictionChain).toEqual(['US', 'US-CA', 'US-CA-LOS_ANGELES']);
     expect(res.body.hits[0]).toMatchObject({ ruleKey: RULE_KEYS.caDepositCap, action: 'block', severity: 'high' });
     expect(res.body.evaluationIds).toHaveLength(1);
-    const tx = await m.post('/rules/evaluate').send({ domain: 'deposit', resourceType: 'lease', resourceId: 'lease_fixture_2', facts: { rentCents: 180000, depositCents: 360000 }, propertyId: fx.propA.id });
+    const tx = await m.post('/rules/evaluate').send({ domain: 'deposit', resourceType: 'lease', resourceId: leaseTX.id, facts: { rentCents: 180000, depositCents: 360000 }, propertyId: fx.propA.id });
     expect(tx.body.result).toBe('allow');
     expect(tx.body.evaluationIds).toEqual([]);
-    const queued = await prisma.auditLog.findFirst({ where: { tenantOrgId: fx.a.id, action: 'compliance.evaluate', resourceId: 'lease_fixture_1' } });
+    const queued = await prisma.auditLog.findFirst({ where: { tenantOrgId: fx.a.id, action: 'compliance.evaluate', resourceId: leaseCA.id } });
     expect(queued?.outcome).toBe('deny');
+    // A resource that does not exist in the org is evaluated as a dry run: the caller sees the hit but nothing is queued (B-30).
+    const ghost = await m.post('/rules/evaluate').send({ domain: 'deposit', resourceType: 'lease', resourceId: 'lease_nope', facts: { rentCents: 180000, depositCents: 360000 }, propertyId: caProp.id });
+    expect(ghost.status).toBe(201);
+    expect(ghost.body.result).toBe('block');
+    expect(ghost.body.evaluationIds).toEqual([]);
+    expect(await prisma.ruleEvaluation.count({ where: { tenantOrgId: fx.a.id, resourceId: 'lease_nope' } })).toBe(0);
+    // Another org's lease is just as invisible (no queue item, no existence leak).
+    const leaseB = await prisma.lease.create({ data: { tenantOrgId: fx.b.id, propertyId: fx.propB.id, unitId: (await createUnit(fx.b, fx.propB.id, 'B-1')).id, status: 'draft', startDate: new Date('2026-01-01'), endDate: new Date('2026-12-31'), rentCents: 1000, createdBy: fx.managers.b.id } });
+    expect((await m.post('/rules/evaluate').send({ domain: 'deposit', resourceType: 'lease', resourceId: leaseB.id, facts: { rentCents: 180000, depositCents: 360000 }, propertyId: caProp.id })).body.evaluationIds).toEqual([]);
+    expect(await prisma.ruleEvaluation.count({ where: { resourceId: leaseB.id } })).toBe(0);
     const evt = await prisma.auditLog.count({ where: { tenantOrgId: fx.a.id, action: 'compliance.evaluate' } });
     expect(evt).toBeGreaterThanOrEqual(2);
   });
@@ -151,11 +167,14 @@ describe('compliance API (Days 41-45): catalog, evaluate, queue, overrides, guar
     const o = await asUser(officerA);
     const q = await o.get('/rules/evaluations?reviewed=false');
     expect(q.status).toBe(200);
-    const item = q.body.items.find((e: { resourceId: string }) => e.resourceId === 'lease_fixture_1');
+    const item = q.body.items.find((e: { resourceId: string }) => e.resourceId === leaseCA.id);
     expect(item).toMatchObject({ ruleKey: RULE_KEYS.caDepositCap, result: 'block', severity: 'high', domain: 'deposit', jurisdiction: 'US-CA' });
     expect(new Date(item.dueAt).getTime() - new Date(item.createdAt).getTime()).toBe(7 * 86_400_000);
     expect((await o.get('/rules/evaluations?severity=low')).body.items).toHaveLength(0);
-    expect((await o.get(`/rules/evaluations?resourceType=lease&resourceId=lease_fixture_1`)).body.items).toHaveLength(1);
+    expect((await o.get(`/rules/evaluations?resourceType=lease&resourceId=${leaseCA.id}`)).body.items).toHaveLength(1);
+    // a property-scoped manager has no org-wide queue (B-15)
+    const scopedManager = await asUser(await createUser(fx.a, 'property_manager', undefined, { scopeType: 'property', scopeId: fx.propA.id }));
+    expect((await scopedManager.get('/rules/evaluations')).status).toBe(403);
     // other tenant sees nothing and cannot resolve
     const b = await asUser(officerB);
     expect((await b.get('/rules/evaluations')).body.items).toHaveLength(0);
@@ -199,7 +218,7 @@ describe('compliance API (Days 41-45): catalog, evaluate, queue, overrides, guar
     expect(active.body).toMatchObject({ status: 'active', approvedBy: pa2User.id });
     // draft rules are not evaluated; active ones are
     const m = await asUser(fx.managers.a);
-    const hit = await m.post('/rules/evaluate').send({ domain: 'rent', resourceType: 'lease', resourceId: 'lease_fixture_3', facts: { increasePercent: 12 }, propertyId: caProp.id });
+    const hit = await m.post('/rules/evaluate').send({ domain: 'rent', resourceType: 'lease', resourceId: leaseCA2.id, facts: { increasePercent: 12 }, propertyId: caProp.id });
     expect(hit.body.hits.map((h: { ruleKey: string }) => h.ruleKey)).toEqual(['us-ca.rent.cap_test']);
     const v2 = await pa2.post(`/rules/${created.body.id}/new-version`).send({ conditions: { all: [{ field: 'increasePercent', op: 'gt', value: 5 }] } });
     expect(v2.status).toBe(201);
@@ -211,7 +230,7 @@ describe('compliance API (Days 41-45): catalog, evaluate, queue, overrides, guar
     expect((await o.post(`/rules/${v2.body.id}/retire`)).status).toBe(403);
     const retire = await pa1.post(`/rules/${v2.body.id}/retire`);
     expect(retire.body.status).toBe('retired');
-    expect((await m.post('/rules/evaluate').send({ domain: 'rent', resourceType: 'lease', resourceId: 'lease_fixture_4', facts: { increasePercent: 12 }, propertyId: caProp.id })).body.result).toBe('allow');
+    expect((await m.post('/rules/evaluate').send({ domain: 'rent', resourceType: 'lease', resourceId: leaseCA2.id, facts: { increasePercent: 12 }, propertyId: caProp.id })).body.result).toBe('allow');
   });
 
   it('jurisdiction resolve + override (approver only, audited); other tenant property is 404', async () => {

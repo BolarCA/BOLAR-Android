@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeAll } from 'vitest';
-import { twoTenantFixture, createUser } from '@bolar/testing';
+import { twoTenantFixture, createUser, createProperty } from '@bolar/testing';
 import { prisma } from '@bolar/db';
 import { asUser } from './helpers.js';
-import { addBusinessDays, businessDaysBetween } from '../modules/screening/state.js';
+import { addBusinessDays, adverseMachine, businessDaysBetween } from '../modules/screening/state.js';
 import { RULE_KEYS, ensureStarterRules } from '../modules/compliance/starter-rules.js';
 
 describe('business-day helpers', () => {
@@ -58,10 +58,19 @@ describe('screening (Days 43, 58): consent gate, restricted report, human decisi
     const o = await asUser(officer);
     const q = await o.get(`/rules/evaluations?resourceType=application&resourceId=${appId}`);
     expect(q.body.items.map((e: { ruleKey: string; result: string }) => [e.ruleKey, e.result])).toEqual([[RULE_KEYS.consentBeforeScreening, 'block']]);
-    const consent = await m.post(`/applications/${appId}/consent`).send({ consentDocumentId: 'doc_consent_1' });
+    // Consent needs a stored document owned by the applicant (B-10): the recorder's assertion alone is refused.
+    expect((await m.post(`/applications/${appId}/consent`).send({})).status).toBe(400);
+    expect((await m.post(`/applications/${appId}/consent`).send({ consentDocumentId: 'doc_consent_1' })).status).toBe(400);
+    const strangerDoc = await prisma.document.create({ data: { tenantOrgId: fx.a.id, ownerType: 'property', ownerId: fx.propA.id, title: 'Unrelated file', category: 'general', createdBy: fx.managers.a.id } });
+    expect((await m.post(`/applications/${appId}/consent`).send({ consentDocumentId: strangerDoc.id })).status).toBe(400);
+    const consentDoc = await prisma.document.create({ data: { tenantOrgId: fx.a.id, ownerType: 'tenant_profile', ownerId: applicant.id, title: 'Signed screening consent', category: 'general', classification: 'confidential', createdBy: fx.managers.a.id } });
+    const consent = await m.post(`/applications/${appId}/consent`).send({ consentDocumentId: consentDoc.id });
     expect(consent.status).toBe(201);
-    expect(consent.body).toMatchObject({ status: 'pending_consent', consentDocId: 'doc_consent_1' });
+    expect(consent.body).toMatchObject({ status: 'pending_consent', consentDocId: consentDoc.id });
     expect(consent.body.consentAt).not.toBeNull();
+    const consentAudit = await prisma.auditLog.findFirst({ where: { action: 'screening.consent', resourceId: consent.body.id } });
+    expect(consentAudit!.actorId).toBe(fx.managers.a.id);
+    expect((consentAudit!.after as { consentDocId: string; recordedBy: string }).consentDocId).toBe(consentDoc.id);
     const ordered = await m.post(`/applications/${appId}/screening-orders`).send({ products: ['credit', 'eviction'] });
     expect(ordered.status).toBe(201);
     expect(ordered.body.status).toBe('ordered');
@@ -117,7 +126,8 @@ describe('screening (Days 43, 58): consent gate, restricted report, human decisi
     adverseId = decided.body.adverseAction.id;
     preNoticeId = decided.body.adverseAction.noticeId;
     const aa = await prisma.adverseAction.findUniqueOrThrow({ where: { id: adverseId } });
-    expect(businessDaysBetween(aa.createdAt, aa.waitingPeriodEndsAt!)).toBe(5);
+    // The waiting period is anchored at the notice being sent, not at the decision (B-9): no end date yet.
+    expect(aa.waitingPeriodEndsAt).toBeNull();
     const notice = await prisma.notice.findUniqueOrThrow({ where: { id: preNoticeId } });
     expect(notice).toMatchObject({ kind: 'adverse_action', templateKey: 'notice.pre_adverse', status: 'draft', recipientId: applicant.id });
     expect(notice.bodyDraft).toContain('Dear Zara Zeta');
@@ -141,6 +151,9 @@ describe('screening (Days 43, 58): consent gate, restricted report, human decisi
     const waiting = await m.post(`/adverse-actions/${adverseId}/advance`);
     expect(waiting.status).toBe(200);
     expect(waiting.body.stage).toBe('waiting');
+    // Five business days from the moment the notice was sent (B-9), even though the decision happened earlier.
+    const sentNotice = await prisma.notice.findUniqueOrThrow({ where: { id: preNoticeId } });
+    expect(new Date(waiting.body.waitingPeriodEndsAt).toISOString()).toBe(addBusinessDays(sentNotice.sentAt!, 5).toISOString());
     const early = await m.post(`/adverse-actions/${adverseId}/advance`);
     expect(early.status).toBe(409);
     expect(early.body.message).toContain(RULE_KEYS.adverseWaitingPeriod);
@@ -172,11 +185,56 @@ describe('screening (Days 43, 58): consent gate, restricted report, human decisi
     const id = decided.body.adverseAction.id;
     expect((await m.post(`/adverse-actions/${id}/dispute`)).body.stage).toBe('disputed');
     expect((await m.post(`/adverse-actions/${id}/advance`)).status).toBe(409);
+    // A dispute resolved against the applicant resumes the clock (B-9): the notice was never sent, so back to pre_adverse.
+    const resumed = await m.post(`/adverse-actions/${id}/resume`);
+    expect(resumed.status).toBe(200);
+    expect(resumed.body).toMatchObject({ stage: 'pre_adverse', waitingPeriodEndsAt: null });
+    expect((await m.post(`/adverse-actions/${id}/resume`)).status).toBe(409); // only disputed actions resume
+    expect(adverseMachine.canTransition('disputed', 'waiting', ['adverse_action:manage']).ok).toBe(true);
+    expect((await m.post(`/adverse-actions/${id}/dispute`)).body.stage).toBe('disputed');
     expect((await m.post(`/adverse-actions/${id}/withdraw`)).body.stage).toBe('withdrawn');
     expect((await m.get(`/applications/${app2.body.id}`)).body.status).toBe('review');
     const list = await m.get('/adverse-actions');
     expect(list.body.items.length).toBeGreaterThanOrEqual(2);
     expect((await (await asUser(fx.managers.b)).get('/adverse-actions')).body.items).toHaveLength(0);
     expect((await (await asUser(fx.managers.b)).get('/applications')).body.items).toHaveLength(0);
+  });
+
+  it('a resumed dispute on a sent notice restarts the five-business-day clock (B-9)', async () => {
+    const m = await asUser(fx.managers.a);
+    const o = await asUser(officer);
+    const app3 = await m.post('/applications').send({ propertyId: fx.propA.id, applicantId: applicant.id });
+    await m.post(`/applications/${app3.body.id}/submit`);
+    await prisma.application.update({ where: { id: app3.body.id }, data: { status: 'review' } });
+    const decided = await m.post(`/applications/${app3.body.id}/decide`).send({ decision: 'denied', reasonCodes: ['rental_history'] });
+    const id = decided.body.adverseAction.id;
+    const noticeId = decided.body.adverseAction.noticeId;
+    await m.post(`/notices/${noticeId}/submit`);
+    await o.post(`/notices/${noticeId}/approve`);
+    await m.post(`/notices/${noticeId}/send`);
+    expect((await m.post(`/adverse-actions/${id}/advance`)).body.stage).toBe('waiting');
+    // Simulate most of the wait having elapsed, then a dispute.
+    await prisma.adverseAction.update({ where: { id }, data: { waitingPeriodEndsAt: addBusinessDays(new Date(), 1) } });
+    expect((await m.post(`/adverse-actions/${id}/dispute`)).body.stage).toBe('disputed');
+    const resumed = await m.post(`/adverse-actions/${id}/resume`);
+    expect(resumed.body.stage).toBe('waiting');
+    expect(businessDaysBetween(new Date(), new Date(resumed.body.waitingPeriodEndsAt))).toBe(5);
+    const early = await m.post(`/adverse-actions/${id}/advance`);
+    expect(early.status).toBe(409);
+    expect(early.body.message).toContain(RULE_KEYS.adverseWaitingPeriod);
+    expect(await prisma.auditLog.count({ where: { action: 'adverse_action.resumed', resourceId: id } })).toBe(1);
+  });
+
+  it('list routes apply scoped roles: a manager scoped to another property sees no applications or adverse actions (B-15)', async () => {
+    const otherProp = await createProperty(fx.a, { name: 'Elm Annex' });
+    const scoped = await asUser(await createUser(fx.a, 'property_manager', undefined, { scopeType: 'property', scopeId: otherProp.id }));
+    expect((await scoped.get('/applications')).body.items).toHaveLength(0);
+    expect((await scoped.get('/adverse-actions')).body.items).toHaveLength(0);
+    expect((await scoped.get(`/applications/${appId}`)).status).toBe(404);
+    const onPropA = await asUser(await createUser(fx.a, 'property_manager', undefined, { scopeType: 'property', scopeId: fx.propA.id }));
+    expect((await onPropA.get('/applications')).body.items.map((a: { id: string }) => a.id)).toContain(appId);
+    expect((await onPropA.get('/adverse-actions')).body.items.length).toBeGreaterThanOrEqual(2);
+    const m = await asUser(fx.managers.a);
+    expect((await m.get('/applications')).body.items.map((a: { id: string }) => a.id)).toContain(appId);
   });
 });
