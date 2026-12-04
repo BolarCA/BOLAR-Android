@@ -3,7 +3,9 @@ import {
   z, idParams, paginationQuery, okSchema, userProfile, userPage, updateUser, invitation, invitationPage, createInvitation, createInvitationResponse, acceptInvitation,
   roleAssignment, assignRole, permissionCatalog, relationship, relationshipPage, createRelationship, relationshipQuery, accessCheckRequest, accessCheckResponse,
 } from '@bolar/contracts';
-import { errors, toPage, decodeCursor, PERMISSIONS, ROLE_PERMISSIONS, ROLE_SCOPES, isRole, type Role, type ScopeType } from '@bolar/shared';
+import { AppError, errors, toPage, decodeCursor, PERMISSIONS, ROLE_PERMISSIONS, ROLE_SCOPES, isRole, type Role, type ScopeType } from '@bolar/shared';
+import { notify } from '../notification/service.js';
+import { logger } from '../../logger.js';
 import { hashPassword } from '@bolar/db';
 import { defineRoute, mount, toDto } from '../../shared/route.js';
 import { prisma, tenantDb } from '../../shared/db.js';
@@ -103,7 +105,21 @@ export const iamRoutes = [
       const inv = await prisma.invitation.create({ data: { tenantOrgId: ctx.tenantOrgId!, email: body.email, role: body.role, scopeType: body.scopeType, scopeId, tokenHash: hashToken(token), invitedBy: ctx.actor!.userId, expiresAt: new Date(Date.now() + INVITE_TTL_MS) } });
       await audit(ctx, { action: 'invitation.create', resourceType: 'invitation', resourceId: inv.id, after: { role: inv.role, scopeType: inv.scopeType, scopeId } });
       const acceptUrl = `${config().WEB_BASE_URL}/accept-invite?token=${token}`;
-      await publish(ctx, 'invitation.created', { invitationId: inv.id, acceptUrl, templateKey: 'invite.staff' });
+      // The raw token is sent by the API itself as a secret (never persisted) template variable; the domain event carries
+      // only the invitation id. The worker's `invitation.created` reaction shares the idempotency key and deduplicates.
+      const orgRow = await prisma.tenantOrg.findFirst({ where: { id: ctx.tenantOrgId! }, select: { name: true } });
+      try {
+        await notify(ctx, {
+          recipientAddress: inv.email, channel: 'email', templateKey: 'invite.staff',
+          variables: { orgName: orgRow?.name ?? '', name: inv.email.split('@')[0] ?? 'there', expiresAt: inv.expiresAt.toISOString().slice(0, 10) },
+          secretVariables: { acceptUrl },
+          idempotencyKey: `${ctx.requestId}:invite.staff:${inv.email}`.slice(0, 160),
+        });
+      } catch (err) {
+        if (!(err instanceof AppError && err.code === 'validation_error')) throw err;
+        logger.warn({ invitationId: inv.id, requestId: ctx.requestId, err: err.message }, 'staff invite email not sent (no approved template)');
+      }
+      await publish(ctx, 'invitation.created', { invitationId: inv.id, templateKey: 'invite.staff' });
       // acceptUrl is returned to the inviter only in non-production so local flows work without email.
       return { status: 201, body: { ...toDto(inv), status: 'pending', ...(config().NODE_ENV !== 'production' ? { acceptUrl } : {}) } };
     } }),

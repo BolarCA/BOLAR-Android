@@ -44,6 +44,17 @@ export const packetExportRoutes = [
     request: { body: createExportJob }, responses: { 201: exportJob },
     handler: async ({ body, ctx }) => {
       await assertSourceExists(ctx.tenantOrgId!, body.sourceType, body.sourceId);
+      // Government users (no staff role) may request packets only for their own approved agency requests, never
+      // for arbitrary leases, tenant profiles or cases in the org (review pass 2, finding C-7).
+      if (ctx.roles.length > 0 && ctx.roles.every((r) => r.role === 'government')) {
+        const req = body.kind === 'agency_request' && body.sourceType === 'agency_request'
+          ? await prisma.agencyRequest.findFirst({ where: { id: body.sourceId, tenantOrgId: ctx.tenantOrgId!, status: 'approved', requesterUserId: ctx.actor!.userId }, select: { id: true } })
+          : null;
+        if (!req) {
+          await audit(ctx, { action: 'access.denied', resourceType: 'export_job', resourceId: null, outcome: 'deny', metadata: { permission: 'export:request', reason: 'government actor may only export its own approved agency request', kind: body.kind, sourceType: body.sourceType } });
+          throw errors.forbidden('Government users may only request packets for their own approved agency requests');
+        }
+      }
       if (body.sourceType === 'case') {
         // Privileged cases: only someone who can open the case may request its packet.
         const c = await prisma.case.findFirst({ where: { id: body.sourceId, tenantOrgId: ctx.tenantOrgId! } });

@@ -21,10 +21,12 @@ export class MockSignatureProvider implements SignatureProvider {
   private readonly secret: string;
   constructor(env: NodeJS.ProcessEnv = process.env) { this.secret = mockWebhookSecret('docusign', env, ['DOCUSIGN_WEBHOOK_SECRET', 'DOCUSIGN_HMAC_KEY'], 'ds_mock_hmac'); }
   async validateConfig() {}
+  private readonly tenants = new Map<string, string | null>();
   async execute(input: EnvelopeRequest, ctx: AdapterRequestContext): Promise<EnvelopeResult> {
     this.log.record(input, ctx);
     const externalId = `env_mock_${randomUUID()}`;
     this.statuses.set(externalId, 'sent');
+    this.tenants.set(externalId, input.metadata?.tenantOrgId ?? ctx.tenantOrgId ?? null);
     return { externalId, status: 'sent' };
   }
   async getStatus(externalId: string, _ctx?: AdapterRequestContext) { return this.statuses.get(externalId) ?? 'created'; }
@@ -37,7 +39,9 @@ export class MockSignatureProvider implements SignatureProvider {
   }
   async signedWebhook(envelopeId: string, event: 'envelope-sent' | 'envelope-delivered' | 'envelope-completed' | 'envelope-declined' | 'envelope-voided'): Promise<{ headers: Record<string, string>; body: string }> {
     const { createHmac } = await import('node:crypto');
-    const body = JSON.stringify({ event, data: { envelopeId, envelopeSummary: { status: event.replace('envelope-', '') } } });
+    // Echo the tenant like DocuSign Connect does with our custom field, so the API can cross-check the envelope's org.
+    const tenantOrgId = this.tenants.get(envelopeId) ?? null;
+    const body = JSON.stringify({ event, data: { envelopeId, ...(tenantOrgId ? { tenantOrgId } : {}), envelopeSummary: { status: event.replace('envelope-', ''), ...(tenantOrgId ? { customFields: { textCustomFields: [{ name: 'tenantOrgId', value: tenantOrgId }] } } : {}) } } });
     this.statuses.set(envelopeId, event.replace('envelope-', '') as EnvelopeStatus);
     return { headers: { 'x-docusign-signature-1': createHmac('sha256', this.secret).update(body).digest('hex') }, body };
   }

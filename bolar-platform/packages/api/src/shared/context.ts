@@ -70,7 +70,8 @@ export async function buildContext(req: Request, res: Response, next: NextFuncti
       const target = await prisma.tenantOrg.findFirst({ where: { OR: [{ id: targetHdr }, { slug: targetHdr }] }, select: { id: true } });
       if (!target) throw errors.forbidden();
       if (!user.isPlatform) throw errors.forbidden();
-      const support = await prisma.supportSession.findFirst({ where: { tenantOrgId: target.id, agentUserId: user.id, endedAt: null, endsAt: { gt: new Date() } }, select: { id: true } });
+      // Only an approved session counts (agent-started sessions wait for a platform admin; review pass 2, B-11).
+      const support = await prisma.supportSession.findFirst({ where: { tenantOrgId: target.id, agentUserId: user.id, endedAt: null, endsAt: { gt: new Date() }, approvedBy: { not: null } }, select: { id: true } });
       const platformRoles = await prisma.roleAssignment.findMany({ where: { userId: user.id, scopeType: 'platform', revokedAt: null } });
       const isPlatformAdmin = platformRoles.some((r) => r.role === 'platform_admin');
       if (!support && !isPlatformAdmin) throw errors.forbidden();

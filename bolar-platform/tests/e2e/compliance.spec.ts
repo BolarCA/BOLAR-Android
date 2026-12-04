@@ -42,6 +42,16 @@ test.describe('screening journey (manager) @smoke', () => {
     // Ordering before consent is blocked by the FCRA rule (409 with the rule key in the message)
     await detail.getByRole('button', { name: 'Order screening' }).click();
     await expect(detail.getByRole('alert')).toContainText('us.fcra.consent_before_screening');
+    // Consent needs the signed form on file: upload it against the application, then record it from the picker.
+    await detail.getByRole('button', { name: 'Upload consent form' }).click();
+    const upload = page.getByRole('dialog', { name: 'Upload a document' });
+    await upload.getByLabel('Title').fill('Signed FCRA consent form');
+    await upload.getByLabel('Category').selectOption('general');
+    await upload.locator('#upload-file').setInputFiles({ name: 'consent.txt', mimeType: 'text/plain', buffer: Buffer.from('I consent to a consumer report for this application.') });
+    await upload.getByRole('button', { name: 'Upload', exact: true }).click();
+    await expect(upload.getByText('Uploaded "Signed FCRA consent form"')).toBeVisible({ timeout: 20_000 });
+    await upload.getByRole('button', { name: 'Done' }).click();
+    await expect(detail.getByLabel('Signed consent form')).toHaveValue(/.+/);
     await detail.getByRole('button', { name: 'Record applicant consent' }).click();
     await expect(detail).toContainText(/consent \d/);
     await detail.getByRole('button', { name: 'Order screening' }).click();
@@ -60,7 +70,8 @@ test.describe('screening journey (manager) @smoke', () => {
     await modal.getByLabel('credit history').check();
     await modal.getByRole('button', { name: 'Confirm decision' }).click();
     await expect(page.getByTestId('adverse-action')).toContainText('pre adverse');
-    await expect(page.getByTestId('adverse-action')).toContainText('Waiting period ends');
+    // The FCRA waiting period is anchored at the moment the pre-adverse notice is sent, not at the decision.
+    await expect(page.getByTestId('adverse-action')).toContainText('must be approved and sent before the waiting period starts');
     await expect(page.getByTestId('adverse-action')).toContainText('credit history');
   });
 

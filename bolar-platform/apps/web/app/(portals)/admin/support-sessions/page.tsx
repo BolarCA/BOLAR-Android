@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useAuth, useCan } from '@/lib/auth';
 import { ApiError, getActAsOrg, setActAsOrg } from '@/lib/api-client';
 import { useOrgs } from '@/lib/hooks/iam';
-import { relTime, useEndSupportSession, useStartSupportSession, useSupportSessions, type SupportSessionDto } from '@/lib/hooks/platform';
+import { relTime, useApproveSupportSession, useEndSupportSession, useStartSupportSession, useSupportSessions, type SupportSessionDto } from '@/lib/hooks/platform';
 import { Alert, Badge, Button, Drawer, PageHeader, Select, Table } from '@/components/ui';
 import { Denied, StateView } from '@/components/ui/state-view';
 
@@ -19,6 +19,8 @@ export default function SupportSessionsPage() {
   useEffect(() => { setActAs(getActAsOrg()); }, []);
   const sessions = useSupportSessions(filter === 'true' ? { active: 'true' } : {});
   const end = useEndSupportSession();
+  const approve = useApproveSupportSession();
+  const canApprove = useCan('platform:admin');
   if (!canStart || !me?.actor.isPlatform) return <Denied />;
   const actOn = (slug: string) => { setActAsOrg(slug); qc.clear(); window.location.assign('/admin'); };
   const stopActing = () => { setActAsOrg(null); qc.clear(); window.location.assign('/admin/support-sessions'); };
@@ -40,9 +42,10 @@ export default function SupportSessionsPage() {
               { key: 'agent', header: 'Agent', render: (s) => <span className="text-sm">{s.agent?.name ?? s.agentUserId}{s.agentUserId === me.actor.id ? ' (you)' : ''}</span> },
               { key: 'reason', header: 'Reason', render: (s) => <span className="text-sm">{s.reason}</span> },
               { key: 'window', header: 'Window', render: (s) => <span className="whitespace-nowrap text-xs">{new Date(s.startedAt).toLocaleString()}<br />{s.endedAt ? `ended ${relTime(s.endedAt)}` : `ends ${relTime(s.endsAt)}`}</span> },
-              { key: 'state', header: 'State', render: (s) => <Badge tone={s.active ? 'warning' : 'neutral'}>{s.active ? 'active' : s.endedAt ? 'ended' : 'expired'}</Badge> },
-              { key: 'actions', header: '', className: 'text-right', render: (s) => s.active ? (
+              { key: 'state', header: 'State', render: (s) => <Badge tone={s.active ? 'warning' : s.status === 'pending_approval' ? 'info' : 'neutral'}>{s.active ? 'active' : s.status === 'pending_approval' ? 'awaiting approval' : s.endedAt ? 'ended' : 'expired'}</Badge> },
+              { key: 'actions', header: '', className: 'text-right', render: (s) => s.active || s.status === 'pending_approval' ? (
                 <div className="flex justify-end gap-2">
+                  {s.status === 'pending_approval' && canApprove && s.agentUserId !== me.actor.id && <Button variant="secondary" onClick={() => approve.mutate(s.id)} aria-label={`Approve support session for ${s.org?.name ?? s.tenantOrgId}`} loading={approve.isPending && approve.variables === s.id}>Approve</Button>}
                   {s.agentUserId === me.actor.id && s.org && actAs !== s.org.slug && <Button variant="secondary" onClick={() => actOn(s.org!.slug)} aria-label={`Act as ${s.org.name}`}>Act as org</Button>}
                   <Button variant="danger" onClick={() => end.mutate(s.id)} aria-label={`End support session for ${s.org?.name ?? s.tenantOrgId}`} loading={end.isPending && end.variables === s.id}>End</Button>
                 </div>

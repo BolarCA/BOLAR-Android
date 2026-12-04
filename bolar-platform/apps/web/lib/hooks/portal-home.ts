@@ -179,7 +179,7 @@ export function useOwnerPortfolio() {
       } else {
         const inv = flat(invoices).filter((i) => isOutstanding(i.status) && i.balanceCents > 0);
         const overdue = inv.filter((i) => isOverdueInvoice(i));
-        const collected = flat(payments).filter((p) => (p.status === 'succeeded' || p.status === 'refunded') && p.receivedAt && new Date(p.receivedAt) >= monthStart).reduce((s, p) => s + p.amountCents, 0);
+        const collected = flat(payments).filter((p) => (p.status === 'succeeded' || p.status === 'partially_refunded' || p.status === 'refunded') && p.receivedAt && new Date(p.receivedAt) >= monthStart).reduce((s, p) => s + p.amountCents - (p.refundedCents ?? 0), 0);
         finance = { available: true, collectedThisMonthCents: collected, overdueCents: overdue.reduce((s, i) => s + i.balanceCents, 0), overdueInvoices: overdue.length, openArCents: inv.reduce((s, i) => s + i.balanceCents, 0), openInvoices: inv.length, source: 'computed' };
       }
     }

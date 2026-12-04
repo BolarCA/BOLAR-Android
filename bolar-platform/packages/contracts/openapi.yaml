@@ -3759,12 +3759,15 @@ components:
       properties:
         consentDocumentId:
           type: string
+          minLength: 1
           maxLength: 64
         provider:
           type: string
           enum:
             - mock
             - transunion
+      required:
+        - consentDocumentId
     OrderScreening:
       type: object
       properties:
@@ -4274,6 +4277,7 @@ components:
           type: string
           minLength: 1
           maxLength: 64
+          pattern: ^[A-Za-z0-9_-]+$
         fileName:
           type: string
           minLength: 1
@@ -6434,11 +6438,14 @@ components:
           enum:
             - pending
             - succeeded
+            - partially_refunded
             - failed
             - refunded
             - disputed
             - canceled
         amountCents:
+          type: integer
+        refundedCents:
           type: integer
         externalId:
           type:
@@ -6464,6 +6471,7 @@ components:
         - method
         - status
         - amountCents
+        - refundedCents
         - externalId
         - failureReason
         - receivedAt
@@ -8765,9 +8773,17 @@ components:
             maxLength: 64
           maxItems: 200
         dateFrom:
-          type: string
+          anyOf:
+            - type: string
+              format: date-time
+            - type: string
+              pattern: ^\d{4}-\d{2}-\d{2}$
         dateTo:
-          type: string
+          anyOf:
+            - type: string
+              format: date-time
+            - type: string
+              pattern: ^\d{4}-\d{2}-\d{2}$
         description:
           type: string
           maxLength: 2000
@@ -8959,9 +8975,13 @@ components:
           type: array
           items:
             type: string
-            minLength: 1
-            maxLength: 64
-          maxItems: 50
+            enum:
+              - ssnLast4
+              - dateOfBirth
+              - phone
+              - email
+              - displayName
+          maxItems: 5
           default: []
         note:
           type: string
@@ -10749,6 +10769,17 @@ components:
             - "null"
           minLength: 1
           maxLength: 64
+        approvedAt:
+          type:
+            - string
+            - "null"
+        status:
+          type: string
+          enum:
+            - pending_approval
+            - active
+            - ended
+            - expired
         startedAt:
           type: string
         endsAt:
@@ -10799,6 +10830,8 @@ components:
         - agentUserId
         - reason
         - approvedBy
+        - approvedAt
+        - status
         - startedAt
         - endsAt
         - endedAt
@@ -13038,7 +13071,7 @@ paths:
       security:
         - bearerAuth: []
       x-bolar-auth: session
-      x-bolar-permission: sensitive_access:request
+      x-bolar-permission: null
       x-bolar-idempotent: false
       parameters:
         - schema:
@@ -13067,9 +13100,10 @@ paths:
           name: status
           in: query
         - schema:
-            type:
-              - boolean
-              - "null"
+            type: string
+            enum:
+              - "true"
+              - "false"
           required: false
           name: mine
           in: query
@@ -13357,16 +13391,22 @@ paths:
           in: query
         - schema:
             type: string
+            minLength: 1
+            maxLength: 120
           required: false
           name: action
           in: query
         - schema:
             type: string
+            minLength: 1
+            maxLength: 64
           required: false
           name: resourceType
           in: query
         - schema:
             type: string
+            minLength: 1
+            maxLength: 64
           required: false
           name: resourceId
           in: query
@@ -17885,6 +17925,76 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /adverse-actions/{id}/resume:
+    post:
+      operationId: resumeAdverseAction
+      summary: "Resolve a dispute against the applicant: back to waiting with a fresh waiting period (or to pre_adverse when the notice was never sent)"
+      tags:
+        - screening
+      security:
+        - bearerAuth: []
+      x-bolar-auth: mfa
+      x-bolar-permission: adverse_action:manage
+      x-bolar-idempotent: false
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: string
+            description: Target org slug/id; platform actors only. Defaults to the token org.
+          required: false
+          description: Target org slug/id; platform actors only. Defaults to the token org.
+          name: X-Tenant-Org
+          in: header
+        - schema:
+            type: string
+            description: Declared purpose for sensitive data access.
+          required: false
+          description: Declared purpose for sensitive data access.
+          name: X-Access-Purpose
+          in: header
+      responses:
+        "200":
+          description: Success response (X-Request-Id header set)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdverseAction"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "403":
+          description: Denied or review required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: Not found (also returned for denied restricted resources)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "409":
+          description: Conflict or idempotency issue
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /adverse-actions/{id}/withdraw:
     post:
       operationId: withdrawAdverseAction
@@ -18560,6 +18670,7 @@ paths:
             type: string
             minLength: 1
             maxLength: 64
+            pattern: ^[A-Za-z0-9_-]+$
           required: true
           name: ownerId
           in: query
@@ -19207,7 +19318,7 @@ paths:
   /notifications/{id}/retry:
     post:
       operationId: retryNotification
-      summary: Re-queue a failed delivery (attempts + 1)
+      summary: Re-queue a failed delivery (attempts + 1); queued, sent and delivered notifications are refused
       tags:
         - notification
       security:
@@ -23189,6 +23300,7 @@ paths:
             enum:
               - pending
               - succeeded
+              - partially_refunded
               - failed
               - refunded
               - disputed
@@ -25192,7 +25304,7 @@ paths:
   /notices/{id}/send:
     post:
       operationId: sendNotice
-      summary: Mark an approved notice as sent and request delivery
+      summary: Mark an approved notice as sent and deliver the approved body by email (409 when the recipient cannot be reached)
       tags:
         - notice
       security:
@@ -26690,13 +26802,13 @@ paths:
   /legal-holds/check:
     get:
       operationId: checkLegalHold
-      summary: Is a resource (or a parent it belongs to) under an active legal hold?
+      summary: Is a resource (or a parent it belongs to) under an active legal hold? (legal_hold:read)
       tags:
         - legal-hold
       security:
         - bearerAuth: []
       x-bolar-auth: session
-      x-bolar-permission: null
+      x-bolar-permission: legal_hold:read
       x-bolar-idempotent: false
       parameters:
         - schema:
@@ -31473,6 +31585,76 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /support-sessions/{id}/approve:
+    post:
+      operationId: approveSupportSession
+      summary: Approve a pending support session (platform admin other than the agent); only approved sessions grant cross-tenant access
+      tags:
+        - platform
+      security:
+        - bearerAuth: []
+      x-bolar-auth: mfa
+      x-bolar-permission: platform:admin
+      x-bolar-idempotent: false
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: string
+            description: Target org slug/id; platform actors only. Defaults to the token org.
+          required: false
+          description: Target org slug/id; platform actors only. Defaults to the token org.
+          name: X-Tenant-Org
+          in: header
+        - schema:
+            type: string
+            description: Declared purpose for sensitive data access.
+          required: false
+          description: Declared purpose for sensitive data access.
+          name: X-Access-Purpose
+          in: header
+      responses:
+        "200":
+          description: Success response (X-Request-Id header set)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SupportSession"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "403":
+          description: Denied or review required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: Not found (also returned for denied restricted resources)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "409":
+          description: Conflict or idempotency issue
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /support-sessions/{id}/end:
     post:
       operationId: endSupportSession
@@ -31564,16 +31746,22 @@ paths:
           in: query
         - schema:
             type: string
+            minLength: 1
+            maxLength: 120
           required: false
           name: action
           in: query
         - schema:
             type: string
+            minLength: 1
+            maxLength: 64
           required: false
           name: resourceType
           in: query
         - schema:
             type: string
+            minLength: 1
+            maxLength: 64
           required: false
           name: resourceId
           in: query

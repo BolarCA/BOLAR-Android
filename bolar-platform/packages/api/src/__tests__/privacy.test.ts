@@ -176,10 +176,10 @@ describe('privacy requests (Day 48): intake, identity, discovery, exceptions, de
     const row = await prisma.privacyRequest.findUnique({ where: { id: intake.body.id } });
     await request(testApp()).post(`/privacy-requests/${intake.body.id}/verify`).send({ externalId: (row!.discoveryJson as { identity: { externalId: string } }).identity.externalId });
     const m = await asUser(fx.managers.a);
-    // A tenant (customer-facing role) who learns the id cannot drive the workflow: 404 + access.denied, even with privacy_request:write.
+    // A tenant (customer-facing role) who learns the id cannot drive the workflow: the role no longer carries
+    // privacy_request:write (403 at the permission gate); the handler-level staff check below is kept as defence in depth.
     const tenant = await asUser(await createUser(fx.a, 'tenant'));
-    for (const action of ['discover', 'review-exceptions', 'fulfill', 'close']) expect((await tenant.post(`/privacy-requests/${intake.body.id}/${action}`).send({})).status).toBe(404);
-    expect(await prisma.auditLog.count({ where: { tenantOrgId: fx.a.id, action: 'access.denied', resourceType: 'privacy_request', resourceId: intake.body.id } })).toBe(4);
+    for (const action of ['discover', 'review-exceptions', 'fulfill', 'close']) expect((await tenant.post(`/privacy-requests/${intake.body.id}/${action}`).send({})).status).toBe(403);
     expect((await prisma.privacyRequest.findUnique({ where: { id: intake.body.id } }))!.status).toBe('identity_verification');
     await m.post(`/privacy-requests/${intake.body.id}/discover`);
     const ex = await m.post(`/privacy-requests/${intake.body.id}/review-exceptions`);

@@ -42,8 +42,14 @@ export function orgPrefix(tenantOrgId: string): string {
   return `org/${tenantOrgId}/`;
 }
 
+/**
+ * A key is inside the tenant prefix only if it starts with `org/<tenantOrgId>/` AND no segment is empty, `.` or `..`
+ * (a prefix check alone would accept `org/<id>/../<other>/file`). Backslashes and NUL are rejected as well.
+ */
 export function assertOrgKey(tenantOrgId: string, key: string): void {
-  if (!key.startsWith(orgPrefix(tenantOrgId))) throw errors.forbidden('Storage key outside tenant prefix');
+  const segments = key.split('/');
+  const malformed = key.includes('\\') || key.includes('\0') || segments.some((seg) => seg === '' || seg === '.' || seg === '..');
+  if (malformed || !key.startsWith(orgPrefix(tenantOrgId)) || segments.length < 3) throw errors.forbidden('Storage key outside tenant prefix');
 }
 
 /** Normalize a user supplied file name into a storage-safe segment (no separators, no control chars). */

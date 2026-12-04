@@ -7,7 +7,7 @@ import { Alert, Badge, Button, Drawer, Input, PageHeader, Select, Table } from '
 import { financeTone as statusTone } from '@/lib/hooks/finance';
 import { StateView } from '@/components/ui/state-view';
 
-const STATUSES = ['pending', 'succeeded', 'failed', 'refunded'];
+const STATUSES = ['pending', 'succeeded', 'partially_refunded', 'refunded', 'failed', 'disputed'];
 
 /** Payments (Day 39): list, record manual payment through the adapter, detail with provider events, approval-gated refund. */
 export function PaymentsScreen() {
@@ -64,10 +64,10 @@ function PaymentDrawer({ id, onClose }: { id: string | null; onClose: () => void
             <section><h3 className="mb-2 font-semibold text-navy-900">Provider events</h3>
               <Table caption="Payment events" rows={p.events} emptyLabel="No events recorded." columns={[{ key: 'type', header: 'Type', render: (e) => e.type }, { key: 'id', header: 'Event id', render: (e) => <span className="break-all text-xs">{e.externalEventId}</span> }, { key: 'when', header: 'At', render: (e) => new Date(e.createdAt).toLocaleString() }]} />
             </section>
-            {canRefund && p.status === 'succeeded' && (
+            {canRefund && (p.status === 'succeeded' || p.status === 'partially_refunded') && (
               <form className="space-y-2 rounded-lg border border-line p-3" onSubmit={(e) => { e.preventDefault(); refund.mutate({ id: p.id, amountCents: Math.round(Number(amount) * 100), reason }); }}>
                 <p className="font-semibold text-navy-900">Refund (approval-gated)</p>
-                <Input label="Refund amount (USD)" type="number" step="0.01" min="0.01" max={(p.amountCents / 100).toFixed(2)} value={amount} onChange={(e) => setAmount(e.target.value)} required />
+                <Input label="Refund amount (USD)" type="number" step="0.01" min="0.01" max={((p.amountCents - (p.refundedCents ?? 0)) / 100).toFixed(2)} value={amount} onChange={(e) => setAmount(e.target.value)} required />
                 <Input label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} minLength={3} required />
                 <Button type="submit" variant="danger" loading={refund.isPending}>Refund</Button>
                 {refund.isError && <Alert tone="danger" title={refund.error instanceof ApiError ? refund.error.message : 'Refund failed'} />}

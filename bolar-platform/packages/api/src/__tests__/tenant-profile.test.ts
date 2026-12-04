@@ -198,8 +198,8 @@ describe('tenant profiles: CRUD, sensitive field classification, self-service re
     expect((await corp.get('/tenant-profiles?limit=100')).body.items.map((p: { id: string }) => p.id)).toEqual([corpProfile.body.id]);
     expect((await corp.get(`/tenant-profiles/${profileId}`)).status).toBe(404);
     expect(await prisma.auditLog.findFirst({ where: { action: 'access.denied', resourceType: 'tenant_profile', resourceId: profileId, actorId: corpUser.id } })).not.toBeNull();
-    // corp admins hold tenant_profile:write but status/kind/linkage/business account are staff-only fields
-    expect((await corp.patch(`/tenant-profiles/${corpProfile.body.id}`).send({ notes: 'badge issued' })).status).toBe(200);
+    // corp admins are read-only on profiles (tenant_profile:write removed in the role matrix review)
+    expect((await corp.patch(`/tenant-profiles/${corpProfile.body.id}`).send({ notes: 'badge issued' })).status).toBe(403);
     expect((await corp.patch(`/tenant-profiles/${corpProfile.body.id}`).send({ status: 'blocked' })).status).toBe(403);
     expect((await corp.post('/tenant-profiles').send({ displayName: 'Self link', userId: corpUser.id })).status).toBe(403);
 

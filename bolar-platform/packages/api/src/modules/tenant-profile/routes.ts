@@ -91,11 +91,14 @@ export const tenantProfileRoutes = [
     handler: async ({ query, ctx }) => {
       const cursor = idCursorArgs(query.cursor);
       const visibility = await visibleProfileWhere(ctx, 'tenant_profile:read');
+      const cleared = await clearanceFor(ctx, null);
+      // `q` matches e-mail only for callers cleared for confidential data: otherwise a redacted field would still be an
+      // enumeration oracle (review pass 2, finding C-8). Sensitive searches are audited below with the cleared read.
+      const emailSearch = classificationRank(cleared) >= classificationRank('confidential');
       const rows = await tenantDb(ctx).tenantProfile.findMany({
-        where: { AND: [visibility, { ...(query.status ? { status: query.status } : {}), ...(query.kind ? { kind: query.kind } : {}), ...(query.q ? { OR: [{ displayName: { contains: query.q, mode: 'insensitive' } }, { email: { contains: query.q, mode: 'insensitive' } }] } : {}) }] },
+        where: { AND: [visibility, { ...(query.status ? { status: query.status } : {}), ...(query.kind ? { kind: query.kind } : {}), ...(query.q ? { OR: [{ displayName: { contains: query.q, mode: 'insensitive' } }, ...(emailSearch ? [{ email: { contains: query.q, mode: 'insensitive' as const } }] : [])] } : {}) }] },
         take: query.limit + 1, orderBy: { id: 'desc' }, ...cursor,
       });
-      const cleared = await clearanceFor(ctx, null);
       // A cleared list hands out confidential contact data for every row, so it is gated and audited once per request
       // with the wildcard resource id, like a detail read is per record (review pass 2, finding A-15).
       if (isGated(cleared)) await requireSensitiveAccess(ctx, { resourceType: RESOURCE, resourceId: '*', classification: cleared }, 'tenant_profile:read_sensitive');

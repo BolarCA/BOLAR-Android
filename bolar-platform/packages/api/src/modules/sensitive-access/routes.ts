@@ -7,10 +7,12 @@ import { audit } from '../../shared/audit.js';
 import { publish } from '../../shared/events.js';
 
 export const sensitiveAccessRoutes = [
-  defineRoute({ method: 'get', path: '/sensitive-access/requests', operationId: 'listSensitiveAccessRequests', summary: 'List sensitive access requests (own, or all with approve permission)', tags: ['sensitive-access'], auth: 'session', permission: 'sensitive_access:request',
+  defineRoute({ method: 'get', path: '/sensitive-access/requests', operationId: 'listSensitiveAccessRequests', summary: 'List sensitive access requests (own, or all with approve permission)', tags: ['sensitive-access'], auth: 'session',
     // `mine` is an explicit true/false enum: z.coerce.boolean() turned the string "false" into true (B-25).
     request: { query: paginationQuery.extend({ status: z.enum(['pending', 'approved', 'denied', 'expired', 'revoked']).optional(), mine: z.enum(['true', 'false']).optional() }) }, responses: { 200: sensitiveAccessPage },
     handler: async ({ query, ctx }) => {
+      // Requesters see their own rows, approvers the whole queue; either permission opens the list.
+      if (!ctx.permissions.has('sensitive_access:request') && !ctx.permissions.has('sensitive_access:approve')) throw errors.forbidden();
       const c = decodeCursor<{ id: string }>(query.cursor);
       const canApprove = ctx.permissions.has('sensitive_access:approve');
       const rows = await tenantDb(ctx).sensitiveAccessRequest.findMany({

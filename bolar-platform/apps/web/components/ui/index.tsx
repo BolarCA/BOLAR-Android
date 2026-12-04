@@ -169,12 +169,15 @@ function useDialogFocus(onClose: () => void) {
 
 function DrawerPanel({ onClose, title, children }: { onClose: () => void; title: string; children: ReactNode }) {
   const panel = useDialogFocus(onClose);
+  // Each drawer labels itself with its own heading id: a drawer opened from inside another drawer (upload from an
+  // application, decision modal from a review) must not inherit the outer title as its accessible name.
+  const titleId = useId();
   return (
     <div className="fixed inset-0 z-40 flex justify-end" role="presentation">
       <button aria-label="Close panel" tabIndex={-1} className="absolute inset-0 bg-navy-900/40" onClick={onClose} />
-      <div ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="drawer-title" className="relative h-full w-full max-w-lg overflow-y-auto bg-surface p-6 shadow-xl outline-none">
+      <div ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby={titleId} className="relative h-full w-full max-w-lg overflow-y-auto bg-surface p-6 shadow-xl outline-none">
         <div className="mb-4 flex items-center justify-between">
-          <h2 id="drawer-title" className="text-lg font-semibold text-navy-900">{title}</h2>
+          <h2 id={titleId} className="text-lg font-semibold text-navy-900">{title}</h2>
           <Button variant="ghost" onClick={onClose} aria-label="Close">✕</Button>
         </div>
         {children}

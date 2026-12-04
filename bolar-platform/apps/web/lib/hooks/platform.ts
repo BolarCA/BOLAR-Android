@@ -52,6 +52,13 @@ export function useStartSupportSession() {
     onSuccess: () => { void qc.invalidateQueries({ queryKey: ['support-sessions'] }); void qc.invalidateQueries({ queryKey: ['platform'] }); },
   });
 }
+export function useApproveSupportSession() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api<SupportSessionDto>(`/support-sessions/${encodeURIComponent(id)}/approve`, { method: 'POST' }),
+    onSuccess: () => { void qc.invalidateQueries({ queryKey: ['support-sessions'] }); void qc.invalidateQueries({ queryKey: ['platform'] }); },
+  });
+}
 export function useEndSupportSession() {
   const qc = useQueryClient();
   return useMutation({

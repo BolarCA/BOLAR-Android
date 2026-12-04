@@ -119,9 +119,15 @@ describe('evidence packet export (Day 50): approval gate, manifest completeness,
     const gov = await asUser(await createUser(fx.a, 'government'));
     expect((await gov.get('/exports')).body.items).toHaveLength(0);
     expect((await gov.get(`/exports/${jobId}`)).status).toBe(404);
-    const own = await gov.post('/exports').send({ kind: 'compliance_review', sourceType: 'property', sourceId: fx.propA.id });
+    // a government user may only export its own approved agency requests, never arbitrary org records (pass 2, C-7)
+    const govDenied = await gov.post('/exports').send({ kind: 'compliance_review', sourceType: 'property', sourceId: fx.propA.id });
+    expect(govDenied.status).toBe(403);
+    expect(await prisma.auditLog.count({ where: { tenantOrgId: fx.a.id, action: 'access.denied', resourceType: 'export_job' } })).toBeGreaterThanOrEqual(1);
+    // a request-only staff role sees just the jobs it filed
+    const books = await asUser(await createUser(fx.a, 'bookkeeper'));
+    const own = await books.post('/exports').send({ kind: 'compliance_review', sourceType: 'property', sourceId: fx.propA.id });
     expect(own.status).toBe(201);
-    expect((await gov.get('/exports')).body.items.map((j: { id: string }) => j.id)).toEqual([own.body.id]);
+    expect((await books.get('/exports')).body.items.map((j: { id: string }) => j.id)).toEqual([own.body.id]);
     const admin = await asUser(fx.admins.a);
     expect((await admin.get('/exports')).body.items.length).toBeGreaterThanOrEqual(3);
     const bLawyer = await asUser(await createUser(fx.b, 'lawyer'));

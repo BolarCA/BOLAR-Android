@@ -198,7 +198,24 @@ report. I verified the high-severity items against the source before accepting t
 | 2C-2 any `user:invite` holder can invite privileged roles (lawyer, compliance_officer, bookkeeper, subaccount_admin); only `org_admin` is gated | yes | fixed in batch 6 |
 | 2C-3 corp_admin / org-scoped landlord see every lease and tenant profile in the org (no business-account scoping) | yes, design gap | open: needs a business-account relationship model before it can be scoped; tracked in the launch gate |
 
-Medium and low items from pass 2 are not yet fixed; they are listed in full below for triage.
+**Update 2026-12-04:** every remaining pass-2 item was then fixed in three parallel streams (merged as `6bc5eb4`,
+`6fa635a` and the stream-C merge, plus an integration commit), with tests, except the two below.
+
+| Pass 2 status | Items |
+| --- | --- |
+| Fixed | 2A-3 to 2A-27 (all); 2B-4 to 2B-31 (all); 2C-4 to 2C-30 (all) |
+| Partial | 2B-32: unknown/inactive org slugs now get the same 201 shape and nothing is stored or e-mailed; a double opt-in before creating the request is not implemented (identity verification already gates every later step) |
+| Open (design) | 2C-3: corporate admins and org-scoped landlords see every lease and tenant profile in the org; needs a business-account relationship model (the portal copy now says so; `corp_admin` lost `tenant_profile:write`) |
+
+Notable behaviour changes from the pass-2 fixes: notices deliver the approved `bodyDraft` and need a reachable recipient;
+list routes are scoped to the actor's properties/subaccounts; malformed cursors answer 400; journal idempotency keys are
+per tenant; payments support partial refunds (`partially_refunded`, `refundedCents`) and park late successes as `disputed`;
+screening consent requires a document on file and the FCRA clock starts when the pre-adverse notice is sent; agent-started
+support sessions wait for a platform admin's approval; the role matrix no longer gives any role both sides of a two-person
+gate (`TWO_PERSON_GATES`); the web Pay drawer takes a provider payment-method reference instead of card details; mock
+webhook secrets must be configured outside development; CI workflows are SHA-pinned with least-privilege tokens.
+
+The original pass-2 reports follow unchanged for reference.
 
 ### Pass 2A: API domain modules: property, tenant-profile, document, media, notification, notice, template, vendor, maintenance
 

@@ -167,7 +167,7 @@ export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
   bookkeeper: ['org:read', 'property:read', 'unit:read', 'lease:read', 'finance:read', 'finance:write', 'finance:post', 'payment:read', 'bank:read', 'document:read', 'export:request', 'audit:read', 'ai:use'],
   lawyer: ['org:read', 'property:read', 'lease:read', 'tenant_profile:read', 'document:read', 'document:read_restricted', 'compliance:read', 'compliance:approve', 'notice:approve', 'template:approve',
     'retention:read', 'privacy_request:read', 'privacy_request:approve', 'legal_hold:read', 'legal_hold:write', 'legal_hold:release',
-    'case:read', 'case:write', 'agency_request:read', 'agency_request:write', 'agency_request:approve', 'export:request', 'export:approve', 'audit:read', 'audit:read_sensitive', 'sensitive_access:request', 'sensitive_access:approve', 'ai:use'],
+    'case:read', 'case:write', 'agency_request:read', 'agency_request:write', 'agency_request:approve', 'export:request', 'export:approve', 'audit:read', 'audit:read_sensitive', 'sensitive_access:approve', 'ai:use'],
   vendor: ['work_order:read', 'work_order:vendor_update', 'media:read', 'media:write', 'document:read'],
   government: ['agency_request:read', 'agency_request:write', 'export:request'],
   // Reviewer role: approves notices drafted by managers and resolves the compliance queue; it drafts no notices and
@@ -191,7 +191,7 @@ export interface TwoPersonGate { request: Permission; approve: Permission; bothS
 export const TWO_PERSON_GATES: readonly TwoPersonGate[] = [
   // Counsel is the accountable approver and also files requests for restricted records in its own cases; the API lists
   // requests under `sensitive_access:request`, so the approver needs both until the list route accepts `approve` too.
-  { request: 'sensitive_access:request', approve: 'sensitive_access:approve', bothSidesAllowedFor: ['lawyer'] },
+  { request: 'sensitive_access:request', approve: 'sensitive_access:approve' },
   { request: 'lease:write', approve: 'lease:approve' },
   { request: 'notice:draft', approve: 'notice:approve' },
   { request: 'template:write', approve: 'template:approve' },

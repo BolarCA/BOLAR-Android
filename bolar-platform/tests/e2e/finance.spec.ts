@@ -58,7 +58,8 @@ test.describe('finance: bookkeeper and resident journeys (Days 36-40) @smoke', (
     await firstPay.click();
     const dialog = page.getByRole('dialog');
     await expect(dialog.getByRole('heading', { name: `Pay ${invoiceNumber}` })).toBeVisible();
-    await expect(dialog.getByLabel('Card number')).toHaveValue('4242 4242 4242 4242');
+    // Card details are collected by the provider, never in BOLAR's DOM: the drawer takes a provider-issued reference.
+    await expect(dialog.getByLabel('Payment method reference')).toHaveValue('pm_mock_card_4242');
     await dialog.getByRole('button', { name: /^Pay \$/ }).click();
     await expect(dialog.locator('[data-state="payment-success"]')).toBeVisible();
     await expect(dialog.getByText('Payment received')).toBeVisible();
