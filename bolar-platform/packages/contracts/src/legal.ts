@@ -1,6 +1,6 @@
 // legal contracts (p34 Legal/gov): privileged cases, deadlines, agency and law-enforcement requests.
 import { z } from './openapi-zod.js';
-import { idSchema, pageOf, paginationQuery } from './common.js';
+import { idSchema, isoDateSchema, pageOf, paginationQuery } from './common.js';
 
 export const CASE_KINDS = ['eviction', 'dispute', 'compliance', 'agency', 'other'] as const;
 export const CASE_STATUSES = ['open', 'active', 'on_hold', 'closed'] as const;
@@ -74,8 +74,8 @@ export const agencyRequestScope = z
     leaseIds: z.array(idSchema).max(100).optional(),
     tenantProfileIds: z.array(idSchema).max(100).optional(),
     documentIds: z.array(idSchema).max(200).optional(),
-    dateFrom: z.string().optional(),
-    dateTo: z.string().optional(),
+    dateFrom: isoDateSchema.optional(),
+    dateTo: isoDateSchema.optional(),
     description: z.string().max(2000).optional(),
   })
   .openapi('AgencyRequestScope');

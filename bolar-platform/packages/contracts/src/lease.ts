@@ -10,7 +10,11 @@ export const LEASE_PARTY_ROLES = ['primary', 'co_tenant', 'guarantor', 'occupant
 export const CHARGE_TYPES = ['rent', 'parking', 'pet', 'utility', 'storage', 'fee'] as const;
 export const CHARGE_CADENCES = ['monthly', 'weekly', 'one_time'] as const;
 
-const termsJsonSchema = z.record(z.string().min(1).max(80), z.union([z.string().max(2000), z.number(), z.boolean(), z.null()])).openapi('LeaseTerms');
+export const LEASE_TERMS_MAX_KEYS = 100;
+const termsJsonSchema = z
+  .record(z.string().min(1).max(80), z.union([z.string().max(2000), z.number(), z.boolean(), z.null()]))
+  .refine((terms) => Object.keys(terms).length <= LEASE_TERMS_MAX_KEYS, { message: `termsJson may hold at most ${LEASE_TERMS_MAX_KEYS} keys` })
+  .openapi('LeaseTerms');
 
 export const leaseParty = z
   .object({ id: idSchema, leaseId: idSchema, tenantProfileId: idSchema, role: z.enum(LEASE_PARTY_ROLES), signedAt: z.string().nullable(), displayName: z.string(), kind: z.string(), userId: idSchema.nullable() })
