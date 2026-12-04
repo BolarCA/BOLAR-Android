@@ -113,7 +113,7 @@ export async function runExportJob(exportJobId: string): Promise<{ status: strin
     const docWhere = { deletedAt: null, OR: [...owners.map((o) => ({ ownerType: o.ownerType, ownerId: o.ownerId })), ...(filters.scope?.documentIds?.length ? [{ id: { in: filters.scope.documentIds } }] : [])], ...(filters.categories?.length ? { category: { in: filters.categories } } : {}), ...dateWhere };
     // Page to completion up to a hard cap and say so in the manifest when the cap was hit (B-22).
     const { rows: docs, truncated: filesTruncated } = await pageAll(
-      (cursor, take) => db.document.findMany({ where: docWhere, include: { versions: { orderBy: { version: 'desc' }, take: 1 } }, orderBy: { id: 'asc' }, take, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}) }),
+      (cursor, pageSize) => db.document.findMany({ where: docWhere, include: { versions: { orderBy: { version: 'desc' }, take: 1 } }, orderBy: { id: 'asc' }, take: pageSize, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}) }),
       EXPORT_MAX_FILES,
     );
     const filesTotal = filesTruncated ? await db.document.count({ where: docWhere }) : docs.length;
@@ -125,7 +125,7 @@ export async function runExportJob(exportJobId: string): Promise<{ status: strin
     const auditWhere = { OR: auditTargets, NOT: { action: 'access.denied' }, ...dateWhere };
     const { rows: auditRows, truncated: auditTruncated } = filters.includeAudit === false
       ? { rows: [], truncated: false }
-      : await pageAll((cursor, take) => db.auditLog.findMany({ where: auditWhere, orderBy: { id: 'asc' }, take, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}) }), EXPORT_MAX_AUDIT_EVENTS);
+      : await pageAll((cursor, pageSize) => db.auditLog.findMany({ where: auditWhere, orderBy: { id: 'asc' }, take: pageSize, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}) }), EXPORT_MAX_AUDIT_EVENTS);
     const auditEventsTotal = auditTruncated ? await db.auditLog.count({ where: auditWhere }) : auditRows.length;
     const auditEvents = auditRows.map((a) => ({ id: a.id, actorId: a.actorId, action: a.action, resourceType: a.resourceType, resourceId: a.resourceId, outcome: a.outcome, requestId: a.requestId, purpose: a.purpose, metadata: a.metadata, createdAt: a.createdAt.toISOString() }));
     const subjectRows = subjectIds.length ? await db.tenantProfile.findMany({ where: { id: { in: subjectIds } }, select: { id: true, displayName: true, email: true, phone: true, dateOfBirth: true, ssnLast4: true, status: true, kind: true, classification: true } }) : [];
