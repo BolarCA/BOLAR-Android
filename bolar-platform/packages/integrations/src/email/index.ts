@@ -1,5 +1,5 @@
 import nodemailer from 'nodemailer';
-import { CallLog, modeFromEnv, requireEnv, type AdapterMode, type AdapterRequestContext, type ProviderAdapter } from '../adapter.js';
+import { CallLog, modeFromEnv, providerFetch, requireEnv, type AdapterMode, type AdapterRequestContext, type ProviderAdapter } from '../adapter.js';
 
 export interface EmailMessage { to: string; subject: string; text: string; html?: string; templateKey?: string }
 export interface EmailResult { messageId: string; accepted: boolean }
@@ -42,7 +42,8 @@ export class SendGridEmailAdapter implements EmailAdapter {
   async validateConfig() { if (this.mode !== 'mock') requireEnv(this.name, this.env, ['SENDGRID_API_KEY']); }
   async execute(input: EmailMessage, ctx: AdapterRequestContext) {
     if (this.mode === 'mock') { this.log.record(input, ctx); return { messageId: `sg_mock_${this.log.calls.length}`, accepted: true }; }
-    const res = await fetch('https://api.sendgrid.com/v3/mail/send', {
+    // Hard timeout: a SendGrid outage must fail the job (and be retried by the queue), not hang the notification worker.
+    const res = await providerFetch(this.name, 'https://api.sendgrid.com/v3/mail/send', {
       method: 'POST', headers: { Authorization: `Bearer ${this.env.SENDGRID_API_KEY}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ personalizations: [{ to: [{ email: input.to }] }], from: { email: this.env.EMAIL_FROM ?? 'no-reply@bolar.local' }, subject: input.subject, content: [{ type: 'text/plain', value: input.text }, ...(input.html ? [{ type: 'text/html', value: input.html }] : [])], ...(this.mode === 'sandbox' ? { mail_settings: { sandbox_mode: { enable: true } } } : {}) }),
     });

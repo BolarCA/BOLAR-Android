@@ -1,4 +1,4 @@
-import { CallLog, modeFromEnv, requireEnv, type AdapterMode, type AdapterRequestContext, type ProviderAdapter } from '../adapter.js';
+import { CallLog, modeFromEnv, providerFetch, requireEnv, type AdapterMode, type AdapterRequestContext, type ProviderAdapter } from '../adapter.js';
 
 export interface SmsMessage { to: string; body: string; templateKey?: string }
 export interface SmsResult { messageId: string; accepted: boolean }
@@ -14,12 +14,11 @@ export class TwilioSmsAdapter implements SmsAdapter {
   async execute(input: SmsMessage, ctx: AdapterRequestContext) {
     if (this.mode === 'mock') { this.log.record(input, ctx); return { messageId: `tw_mock_${this.log.calls.length}`, accepted: true }; }
     const sid = this.env.TWILIO_ACCOUNT_SID!;
-    const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, {
+    const res = await providerFetch<{ sid?: string }>(this.name, `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
       method: 'POST', headers: { Authorization: `Basic ${Buffer.from(`${sid}:${this.env.TWILIO_AUTH_TOKEN}`).toString('base64')}`, 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ To: input.to, From: this.env.TWILIO_FROM!, Body: input.body }),
     });
-    const json = (await res.json().catch(() => ({}))) as { sid?: string };
-    return { messageId: json.sid ?? `tw_${Date.now()}`, accepted: res.ok };
+    return { messageId: res.json?.sid ?? `tw_${Date.now()}`, accepted: res.ok };
   }
 }
 
