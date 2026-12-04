@@ -7,14 +7,15 @@ import {
   unit, unitPage, createUnit, updateUnit, unitQuery, unitStatusChange, unitStatusHistoryPage, propertyHierarchy,
   UNIT_STATUSES, type UnitCountsDto, type UnitStatus,
 } from '@bolar/contracts';
-import { errors, toPage, decodeCursor } from '@bolar/shared';
+import { errors, toPage } from '@bolar/shared';
 import type { Prisma } from '@bolar/db';
 import { defineRoute, mount, toDto, type RouteDef } from '../../shared/route.js';
 import { prisma, tenantDb } from '../../shared/db.js';
 import { audit } from '../../shared/audit.js';
 import { publish } from '../../shared/events.js';
-import { requirePropertyAccess, requirePortfolioAccess, resolvePropertyScope, propertyScopeWhere, portfolioScopeWhere } from './access.js';
+import { requirePropertyAccess, requirePortfolioAccess, resolvePropertyScope, propertyScopeWhere, portfolioScopeWhere, type PropertyScope } from './access.js';
 import { nextUnitStatuses, unitStateMachine } from './state-machine.js';
+import { parseCursor, idCursor, createdAtIdCursor, changedAtIdCursor, unitNumberIdCursor } from './cursor.js';
 
 /**
  * Property module (Days 16-20): portfolio -> property -> building -> unit hierarchy with tenant filters,
@@ -26,6 +27,7 @@ import { nextUnitStatuses, unitStateMachine } from './state-machine.js';
  */
 
 const HIERARCHY_UNIT_CAP = 500;
+const HIERARCHY_BUILDING_CAP = 100;
 type Ctx = Parameters<typeof tenantDb>[0];
 
 const emptyCounts = (): UnitCountsDto => ({ total: 0, vacant: 0, occupied: 0, notice: 0, make_ready: 0, down: 0, reserved: 0 });
@@ -68,6 +70,32 @@ async function validatePropertyLinks(ctx: Ctx, body: { portfolioId?: string | nu
   if (body.ownerUserId && !(await db.userProfile.findFirst({ where: { id: body.ownerUserId }, select: { id: true } }))) throw errors.validation([{ path: 'body.ownerUserId', message: 'Unknown user' }]);
 }
 
+/**
+ * Re-parenting guard for PATCH /properties/:id (review pass 2, finding A-8). Create already limits scoped writers to
+ * their subaccount; update applies the same rule to the *new* `subaccountId`, requires portfolio write access on both
+ * the old and new `portfolioId`, and lets only writers whose scope covers the whole subaccount (or the org) change
+ * `ownerUserId`, which feeds document/media owner visibility.
+ */
+async function assertReparentWithinScope(ctx: Ctx, before: { id: string; subaccountId: string | null; portfolioId: string | null }, body: { subaccountId?: string | null; portfolioId?: string | null; ownerUserId?: string | null }): Promise<void> {
+  const touchesSubaccount = body.subaccountId !== undefined && body.subaccountId !== before.subaccountId;
+  const touchesPortfolio = body.portfolioId !== undefined && body.portfolioId !== before.portfolioId;
+  const touchesOwner = body.ownerUserId !== undefined;
+  if (!touchesSubaccount && !touchesPortfolio && !touchesOwner) return;
+  const scope: PropertyScope = await resolvePropertyScope(ctx, 'property:write');
+  const deny = async (reason: string): Promise<never> => {
+    await audit(ctx, { action: 'access.denied', resourceType: 'property', resourceId: before.id, outcome: 'deny', metadata: { permission: 'property:write', reason } });
+    throw errors.forbidden();
+  };
+  if (!scope.all) {
+    if (touchesSubaccount && !(body.subaccountId && scope.subaccountIds.includes(body.subaccountId))) await deny('moving a property to another subaccount requires org-wide or target-subaccount write scope');
+    const coversWholeSubaccount = !!before.subaccountId && scope.subaccountIds.includes(before.subaccountId);
+    if (touchesOwner && !coversWholeSubaccount) await deny('changing ownerUserId requires org-wide or subaccount-wide write scope');
+  }
+  if (touchesPortfolio) {
+    for (const portfolioId of [before.portfolioId, body.portfolioId]) if (portfolioId) await requirePortfolioAccess(ctx, 'property:write', portfolioId);
+  }
+}
+
 const unitDto = (u: { status: string } & Record<string, unknown>) => ({ ...toDto(u), nextStatuses: nextUnitStatuses(u.status) });
 
 async function loadUnitWithProperty(ctx: Ctx, id: string) {
@@ -82,7 +110,7 @@ export const propertyRoutes: RouteDef[] = [
     request: { query: paginationQuery.extend({ q: z.string().trim().max(100).optional() }) }, responses: { 200: portfolioPage },
     handler: async ({ query, ctx }) => {
       const scope = await resolvePropertyScope(ctx, 'property:read');
-      const c = decodeCursor<{ id: string }>(query.cursor);
+      const c = parseCursor(query.cursor, idCursor);
       const rows = await tenantDb(ctx).portfolio.findMany({
         where: { ...portfolioScopeWhere(ctx, scope), ...(query.q ? { name: { contains: query.q, mode: 'insensitive' } } : {}), ...(c ? { id: { gt: c.id } } : {}) },
         include: { _count: { select: { properties: true } } }, take: query.limit + 1, orderBy: { id: 'asc' },
@@ -127,7 +155,7 @@ export const propertyRoutes: RouteDef[] = [
     request: { query: propertyQuery }, responses: { 200: propertyPage },
     handler: async ({ query, ctx }) => {
       const scope = await resolvePropertyScope(ctx, 'property:read');
-      const c = decodeCursor<{ createdAt: string; id: string }>(query.cursor);
+      const c = parseCursor(query.cursor, createdAtIdCursor);
       const where: Prisma.PropertyWhereInput = {
         ...propertyScopeWhere(scope),
         ...(query.status ? { status: query.status } : query.includeArchived ? {} : { status: { not: 'archived' } }),
@@ -173,6 +201,7 @@ export const propertyRoutes: RouteDef[] = [
       await requirePropertyAccess(ctx, 'property:write', before);
       if (before.status === 'archived') throw errors.conflict('Archived properties are read-only');
       await validatePropertyLinks(ctx, body);
+      await assertReparentWithinScope(ctx, before, body);
       const row = await tenantDb(ctx).property.update({ where: { id: before.id }, data: body });
       await audit(ctx, { action: 'property.update', resourceType: 'property', resourceId: row.id, before: toDto(before), after: body });
       await publish(ctx, 'property.updated', { propertyId: row.id, changed: Object.keys(body) });
@@ -184,9 +213,16 @@ export const propertyRoutes: RouteDef[] = [
       const before = await loadProperty(ctx, params.id);
       await requirePropertyAccess(ctx, 'property:write', before);
       if (before.status === 'archived') throw errors.conflict('Property is already archived');
-      const occupied = await tenantDb(ctx).unit.count({ where: { propertyId: before.id, status: { in: ['occupied', 'notice', 'reserved'] } } });
-      if (occupied > 0) throw errors.conflict(`Cannot archive: ${occupied} unit(s) are occupied, on notice or reserved`);
-      const row = await tenantDb(ctx).property.update({ where: { id: before.id }, data: { status: 'archived' } });
+      // Occupancy guard and status flip run in one transaction with the property row locked, so a unit transition or a
+      // concurrent archive cannot slip between the check and the write (review pass 2, finding A-10).
+      const row = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Property" WHERE id = ${before.id} AND "tenantOrgId" = ${ctx.tenantOrgId!} FOR UPDATE`;
+        const occupied = await tx.unit.count({ where: { tenantOrgId: ctx.tenantOrgId!, propertyId: before.id, status: { in: ['occupied', 'notice', 'reserved'] } } });
+        if (occupied > 0) throw errors.conflict(`Cannot archive: ${occupied} unit(s) are occupied, on notice or reserved`);
+        const updated = await tx.property.updateMany({ where: { id: before.id, tenantOrgId: ctx.tenantOrgId!, status: before.status }, data: { status: 'archived' } });
+        if (updated.count === 0) throw errors.conflict('Property changed concurrently; reload and retry');
+        return tx.property.findFirstOrThrow({ where: { id: before.id, tenantOrgId: ctx.tenantOrgId! } });
+      });
       await audit(ctx, { action: 'property.archive', resourceType: 'property', resourceId: row.id, before: { status: before.status }, after: { status: 'archived' } });
       await publish(ctx, 'property.archived', { propertyId: row.id });
       return { status: 200, body: await propertyDetailDto(ctx, row.id) };
@@ -198,7 +234,7 @@ export const propertyRoutes: RouteDef[] = [
     handler: async ({ params, query, ctx }) => {
       const prop = await loadProperty(ctx, params.id);
       await requirePropertyAccess(ctx, 'property:read', prop);
-      const c = decodeCursor<{ id: string }>(query.cursor);
+      const c = parseCursor(query.cursor, idCursor);
       const rows = await tenantDb(ctx).building.findMany({ where: { propertyId: prop.id, ...(c ? { id: { gt: c.id } } : {}) }, include: { _count: { select: { units: true } } }, take: query.limit + 1, orderBy: { id: 'asc' } });
       const page = toPage(rows, query.limit);
       return { body: { ...page, items: page.items.map(({ _count, ...b }) => ({ ...toDto(b), unitCount: _count.units })) } };
@@ -220,7 +256,7 @@ export const propertyRoutes: RouteDef[] = [
     handler: async ({ params, query, ctx }) => {
       const prop = await loadProperty(ctx, params.id);
       await requirePropertyAccess(ctx, 'unit:read', prop);
-      const c = decodeCursor<{ unitNumber: string; id: string }>(query.cursor);
+      const c = parseCursor(query.cursor, unitNumberIdCursor);
       // Keyset on (unitNumber asc, id asc); status filter uses index unit(tenant_org_id, property_id, status).
       const rows = await tenantDb(ctx).unit.findMany({
         where: {
@@ -279,10 +315,16 @@ export const propertyRoutes: RouteDef[] = [
       await requirePropertyAccess(ctx, 'unit:write', before.property, { type: 'unit', id: before.id });
       const from = before.status as UnitStatus;
       unitStateMachine.assertTransition(from, body.toStatus, [...ctx.permissions]);
+      // Conditional update: the row must still be in `from`, otherwise a concurrent transition won and this one is an
+      // invalid transition from the new state (review pass 2, finding A-10). History therefore never records a false from.
       const row = await prisma.$transaction(async (tx) => {
-        const updated = await tx.unit.update({ where: { id: before.id }, data: { status: body.toStatus, availableFrom: body.availableFrom ? new Date(body.availableFrom) : body.toStatus === 'vacant' ? new Date() : body.toStatus === 'occupied' ? null : before.availableFrom } });
+        const updated = await tx.unit.updateMany({
+          where: { id: before.id, tenantOrgId: ctx.tenantOrgId!, status: from },
+          data: { status: body.toStatus, availableFrom: body.availableFrom ? new Date(body.availableFrom) : body.toStatus === 'vacant' ? new Date() : body.toStatus === 'occupied' ? null : before.availableFrom },
+        });
+        if (updated.count === 0) throw errors.invalidTransition(from, body.toStatus);
         await tx.unitStatusHistory.create({ data: { tenantOrgId: ctx.tenantOrgId!, unitId: before.id, fromStatus: from, toStatus: body.toStatus, changedBy: ctx.actor!.userId, reason: body.reason } });
-        return updated;
+        return tx.unit.findFirstOrThrow({ where: { id: before.id, tenantOrgId: ctx.tenantOrgId! } });
       });
       await audit(ctx, { action: 'unit.status_change', resourceType: 'unit', resourceId: row.id, before: { status: from }, after: { status: body.toStatus, reason: body.reason }, metadata: { propertyId: row.propertyId } });
       await publish(ctx, 'unit.status_changed', { unitId: row.id, propertyId: row.propertyId, from, to: body.toStatus, reason: body.reason });
@@ -293,7 +335,7 @@ export const propertyRoutes: RouteDef[] = [
     handler: async ({ params, query, ctx }) => {
       const u = await loadUnitWithProperty(ctx, params.id);
       await requirePropertyAccess(ctx, 'unit:read', u.property, { type: 'unit', id: u.id });
-      const c = decodeCursor<{ changedAt: string; id: string }>(query.cursor);
+      const c = parseCursor(query.cursor, changedAtIdCursor);
       const rows = await tenantDb(ctx).unitStatusHistory.findMany({
         where: { unitId: u.id, ...(c ? { OR: [{ changedAt: { lt: new Date(c.changedAt) } }, { changedAt: new Date(c.changedAt), id: { lt: c.id } }] } : {}) },
         take: query.limit + 1, orderBy: [{ changedAt: 'desc' }, { id: 'desc' }],
@@ -308,14 +350,19 @@ export const propertyRoutes: RouteDef[] = [
       const prop = await loadProperty(ctx, params.id);
       await requirePropertyAccess(ctx, 'property:read', prop);
       const db = tenantDb(ctx);
-      const [pf, buildings, units, counts] = await Promise.all([
+      const [pf, allBuildings, units, counts] = await Promise.all([
         prop.portfolioId ? db.portfolio.findFirst({ where: { id: prop.portfolioId }, select: { id: true, name: true } }) : Promise.resolve(null),
-        db.building.findMany({ where: { propertyId: prop.id }, orderBy: { createdAt: 'asc' }, take: 100 }),
+        db.building.findMany({ where: { propertyId: prop.id }, orderBy: { createdAt: 'asc' }, take: HIERARCHY_BUILDING_CAP + 1 }),
         db.unit.findMany({ where: { propertyId: prop.id }, orderBy: [{ unitNumber: 'asc' }, { id: 'asc' }], take: HIERARCHY_UNIT_CAP + 1 }),
         unitCountsFor(ctx, [prop.id]),
       ]);
-      const truncated = units.length > HIERARCHY_UNIT_CAP;
-      const visible = truncated ? units.slice(0, HIERARCHY_UNIT_CAP) : units;
+      // `truncated` covers both caps (review pass 2, finding A-21): units of an omitted building are neither listed under
+      // it nor in unassignedUnits, so the client must not treat the tree as complete when the flag is set.
+      const unitsTruncated = units.length > HIERARCHY_UNIT_CAP;
+      const buildingsTruncated = allBuildings.length > HIERARCHY_BUILDING_CAP;
+      const truncated = unitsTruncated || buildingsTruncated;
+      const buildings = buildingsTruncated ? allBuildings.slice(0, HIERARCHY_BUILDING_CAP) : allBuildings;
+      const visible = unitsTruncated ? units.slice(0, HIERARCHY_UNIT_CAP) : units;
       const byBuilding = new Map<string, typeof visible>();
       const unassigned: typeof visible = [];
       for (const u of visible) {

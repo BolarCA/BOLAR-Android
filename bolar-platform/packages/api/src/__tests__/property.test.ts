@@ -265,8 +265,13 @@ describe('property: portfolios, properties, buildings, units (Days 16-20)', () =
     expect(new Set(paged).size).toBe(paged.length);
     expect((await m.get('/properties?limit=101')).status).toBe(400);
     expect((await m.get('/properties?limit=0')).status).toBe(400);
-    // a garbage cursor is ignored (first page), never a 500
-    expect((await m.get('/properties?cursor=not-base64-json')).status).toBe(200);
+    // malformed cursors are a 400 validation error, never a 500 and never a silent restart from page 1 (A-19)
+    const garbage = await m.get('/properties?cursor=not-base64-json');
+    expect(garbage.status).toBe(400);
+    expect(garbage.body.fieldErrors[0].path).toBe('query.cursor');
+    const wrongShape = await m.get(`/properties?cursor=${Buffer.from('{}').toString('base64url')}`);
+    expect(wrongShape.status).toBe(400);
+    expect((await m.get(`/properties/${fx.propA.id}/units?cursor=${Buffer.from('{"id":"x"}').toString('base64url')}`)).status).toBe(400);
   });
 
   // ---- Day 20: index explain check ----
@@ -294,5 +299,59 @@ describe('property: portfolios, properties, buildings, units (Days 16-20)', () =
     const pagePlan = await plan('EXPLAIN SELECT id FROM "Property" WHERE "tenantOrgId" = $1 ORDER BY "createdAt" DESC, id DESC LIMIT 26', [fx.a.id]);
     expect(pagePlan).toContain('Property_tenantOrgId_createdAt_id_idx');
     console.info(`[explain] property filter:\n${propPlan}\n[explain] unit filter:\n${unitPlan}\n[explain] property keyset page:\n${pagePlan}`);
+  });
+
+  // ---- Review pass 2 (A-8, A-10, A-20) ----
+  it('portfolio writes need org-wide write, owner_of or ownerUserId; seeing one property inside is read-only (A-20)', async () => {
+    const admin = await asUser(fx.admins.a);
+    const pf = await admin.post('/portfolios').send({ name: 'Scoped Holdings' });
+    const inside = await createProperty(fx.a, { name: 'Inside Scoped', portfolioId: pf.body.id });
+    await createProperty(fx.a, { name: 'Inside Scoped Two', portfolioId: pf.body.id });
+    const scopedUser = await createUser(fx.a, 'property_manager', 'pf.scoped@alpha.test', { scopeType: 'property', scopeId: inside.id });
+    const s = await asUser(scopedUser);
+    expect((await s.get(`/portfolios/${pf.body.id}`)).status).toBe(200);
+    expect((await s.patch(`/portfolios/${pf.body.id}`).send({ ownerUserId: scopedUser.id })).status).toBe(404);
+    expect(await prisma.auditLog.findFirst({ where: { action: 'access.denied', resourceType: 'portfolio', resourceId: pf.body.id, actorId: scopedUser.id } })).not.toBeNull();
+    expect((await prisma.portfolio.findUniqueOrThrow({ where: { id: pf.body.id } })).ownerUserId).toBeNull();
+    await relate(fx.a, scopedUser.id, 'owner_of', 'portfolio', pf.body.id);
+    expect((await s.patch(`/portfolios/${pf.body.id}`).send({ name: 'Renamed by owner' })).status).toBe(200);
+  });
+
+  it('updating a property cannot re-parent it outside the writer scope (A-8)', async () => {
+    const admin = await asUser(fx.admins.a);
+    const ba = await prisma.businessAccount.findFirstOrThrow({ where: { tenantOrgId: fx.a.id } });
+    const subA = await prisma.subaccount.create({ data: { tenantOrgId: fx.a.id, businessAccountId: ba.id, name: 'Sub A' } });
+    const subB = await prisma.subaccount.create({ data: { tenantOrgId: fx.a.id, businessAccountId: ba.id, name: 'Sub B' } });
+    const prop = await createProperty(fx.a, { name: 'Reparent Me', subaccountId: subA.id });
+    const subAdmin = await asUser(await createUser(fx.a, 'subaccount_admin', 'suba@alpha.test', { scopeType: 'subaccount', scopeId: subA.id }));
+    expect((await subAdmin.patch(`/properties/${prop.id}`).send({ name: 'Still mine' })).status).toBe(200);
+    expect((await subAdmin.patch(`/properties/${prop.id}`).send({ subaccountId: subB.id })).status).toBe(403);
+    expect((await subAdmin.patch(`/properties/${prop.id}`).send({ subaccountId: null })).status).toBe(403);
+    const pf = await admin.post('/portfolios').send({ name: 'Admin Portfolio' });
+    expect((await subAdmin.patch(`/properties/${prop.id}`).send({ portfolioId: pf.body.id })).status).toBe(404); // no write access to that portfolio
+    expect(await prisma.property.findUniqueOrThrow({ where: { id: prop.id } })).toMatchObject({ subaccountId: subA.id, portfolioId: null });
+    // a subaccount-wide writer may change the owner inside its subaccount; a property-scoped manager may not
+    expect((await subAdmin.patch(`/properties/${prop.id}`).send({ ownerUserId: fx.admins.a.id })).status).toBe(200);
+    const scoped = await asUser(await createUser(fx.a, 'property_manager', 'owner.scoped@alpha.test', { scopeType: 'property', scopeId: prop.id }));
+    expect((await scoped.patch(`/properties/${prop.id}`).send({ ownerUserId: fx.managers.a.id })).status).toBe(403);
+    expect((await admin.patch(`/properties/${prop.id}`).send({ subaccountId: subB.id, portfolioId: pf.body.id })).status).toBe(200);
+  });
+
+  it('unit status transitions are conditional updates: racing transitions from the same state succeed once (A-10)', async () => {
+    const m = await asUser(fx.managers.a);
+    const p = await createProperty(fx.a, { name: 'Race Court' });
+    const u = await prisma.unit.create({ data: { tenantOrgId: fx.a.id, propertyId: p.id, unitNumber: 'R1', targetRentCents: 1000 } });
+    // vacant -> down and vacant -> reserved; neither end state allows the other, so exactly one may win
+    const results = await Promise.all([
+      m.post(`/units/${u.id}/status`).send({ toStatus: 'down', reason: 'flood damage' }),
+      m.post(`/units/${u.id}/status`).send({ toStatus: 'reserved', reason: 'deposit paid' }),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    const history = await prisma.unitStatusHistory.findMany({ where: { unitId: u.id, fromStatus: 'vacant' } });
+    expect(history).toHaveLength(1);
+    const current = (await prisma.unit.findUniqueOrThrow({ where: { id: u.id } })).status;
+    expect(history[0]!.toStatus).toBe(current);
+    // archive runs its occupancy guard and status flip in one locked transaction
+    expect((await m.post(`/properties/${p.id}/archive`)).status).toBe(current === 'reserved' ? 409 : 200);
   });
 });

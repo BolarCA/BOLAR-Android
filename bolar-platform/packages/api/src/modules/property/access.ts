@@ -106,10 +106,25 @@ export function portfolioScopeWhere(ctx: RequestContext, scope: PropertyScope): 
   return { OR: or };
 }
 
+/**
+ * Portfolio *write* visibility (review pass 2, finding A-20): seeing one property inside a portfolio is enough to read
+ * it, but renaming it or changing its owner needs org-wide `property:write`, an `owner_of portfolio` edge or being its
+ * `ownerUserId`. A property-scoped manager must not be able to re-own a 40-property portfolio through one property.
+ */
+export function portfolioWriteWhere(ctx: RequestContext, scope: PropertyScope): Prisma.PortfolioWhereInput {
+  if (scope.all) return {};
+  const or: Prisma.PortfolioWhereInput[] = [{ ownerUserId: ctx.actor!.userId }];
+  if (scope.portfolioIds.length) or.push({ id: { in: scope.portfolioIds } });
+  return { OR: or };
+}
+
+const isWritePermission = (permission: Permission): boolean => !permission.endsWith(':read');
+
 export async function requirePortfolioAccess(ctx: RequestContext, permission: Permission, portfolioId: string): Promise<void> {
   if (!ctx.actor) throw errors.unauthenticated();
   const scope = await resolvePropertyScope(ctx, permission);
-  const row = await prisma.portfolio.findFirst({ where: { id: portfolioId, tenantOrgId: ctx.tenantOrgId!, ...portfolioScopeWhere(ctx, scope) }, select: { id: true } });
+  const visibility = isWritePermission(permission) ? portfolioWriteWhere(ctx, scope) : portfolioScopeWhere(ctx, scope);
+  const row = await prisma.portfolio.findFirst({ where: { id: portfolioId, tenantOrgId: ctx.tenantOrgId!, ...visibility }, select: { id: true } });
   if (!row) {
     await audit(ctx, { action: 'access.denied', resourceType: 'portfolio', resourceId: portfolioId, outcome: 'deny', metadata: { permission, reason: 'no covering role or relationship' } });
     throw errors.notFound();
