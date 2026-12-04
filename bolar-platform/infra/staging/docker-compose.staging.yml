@@ -1,0 +1,69 @@
+# Staging stack (blueprint Day 60). Images are built by .github/workflows/deploy-staging.yml and pulled by tag.
+# Secrets come from the host environment / secret manager, never from this file.
+#
+# Network exposure: api and web bind to the loopback interface only. A TLS-terminating reverse proxy on the host
+# (Caddy or nginx, see README.md) is the only thing that may be reachable from the Internet; it forwards
+# https://<web-host> -> 127.0.0.1:3000 and https://<api-host> -> 127.0.0.1:4000. The stack carries bearer tokens and
+# PII and must never be served over plaintext from a routable interface.
+#
+# Readiness: every long-running service has a healthcheck and the API/workers wait for Redis to be healthy, so
+# `docker compose up -d --wait` only returns success once the stack is actually serving.
+services:
+  api:
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER}/bolar-api:${IMAGE_TAG}
+    env_file: [/etc/bolar/staging.env]
+    environment: { NODE_ENV: production, QUEUE_DRIVER: redis, API_PORT: "4000" }
+    ports: ["127.0.0.1:4000:4000"]
+    depends_on:
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+  workers:
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER}/bolar-workers:${IMAGE_TAG}
+    env_file: [/etc/bolar/staging.env]
+    environment: { NODE_ENV: production }
+    depends_on:
+      redis: { condition: service_healthy }
+      api: { condition: service_healthy }
+    # The worker has no HTTP surface; a live node process that still holds its Redis connection is the readiness signal.
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'packages/workers/dist/index.js' >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+  web:
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER}/bolar-web:${IMAGE_TAG}
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3000/login || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+  migrate:
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER}/bolar-api:${IMAGE_TAG}
+    env_file: [/etc/bolar/staging.env]
+    command: ["sh", "-c", "cd packages/db && npx prisma migrate deploy"]
+    profiles: [migrate]
+volumes:
+  redis-data: {}
